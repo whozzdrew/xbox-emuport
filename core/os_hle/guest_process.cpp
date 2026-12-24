@@ -21,6 +21,7 @@ constexpr uint64_t kProcessId = 0x40;
 constexpr uint64_t kThreadId = 0x48;
 constexpr uint64_t kTlsPointer = 0x58;
 constexpr uint64_t kPeb = 0x60;
+constexpr uint64_t kLastError = 0x68;
 constexpr uint64_t kDeallocationStack = 0x1478;
 constexpr uint64_t kSize = 0x2000;
 } // namespace teb
@@ -167,6 +168,10 @@ void GuestProcess::createEnvironment(const std::string& commandLine) {
     log(LogChannel::Hle, LogLevel::Info,
         strf("TEB 0x%" PRIx64 ", PEB 0x%" PRIx64 ", stack 0x%" PRIx64 "-0x%" PRIx64, teb_, peb_,
              stackLimit, stackBase));
+}
+
+void GuestProcess::setLastError(uint32_t error) {
+    memory_.write<uint32_t>(teb_ + teb::kLastError, error);
 }
 
 void GuestProcess::createStaticTls() {

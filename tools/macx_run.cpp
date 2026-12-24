@@ -93,7 +93,8 @@ int main(int argc, char** argv) {
     }
 
 #ifdef MACX_HOST_DEVICES
-    app::addHostDevices(process, app::openMetalDevice());
+    // There is no window to show frames in, so they are rendered offscreen.
+    app::addHostDevices(process, app::openMetalDevice(), gpu::createOffscreenLayer);
 #endif
 
     try {

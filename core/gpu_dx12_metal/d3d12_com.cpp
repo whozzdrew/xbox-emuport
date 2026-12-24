@@ -151,7 +151,7 @@ void require(bool supported, const char* feature) {
 
 // --- d3d12.dll ------------------------------------------------------------------------------------
 
-class D3D12 {
+class D3D12 final : public D3D12Interop {
 public:
     D3D12(os::GuestProcess& process, std::shared_ptr<Device> device,
           std::shared_ptr<IShaderTranslator> translator)
@@ -168,8 +168,10 @@ public:
     void createDevice(HleCall& call) {
         constexpr uint32_t kLevel11_0 = 0xB000;
         constexpr uint32_t kLevel12_2 = 0xC200;
-        if (call.arg(0) != 0) {
-            throw UnimplementedSyscallException("choosing a DXGI adapter");
+        if (call.arg(0) != 0 && !(isAdapter_ && isAdapter_(call.arg(0)))) {
+            log(LogChannel::Gpu, LogLevel::Error, "D3D12CreateDevice: not a DXGI adapter");
+            call.setReturn(hresult::kInvalidArg);
+            return;
         }
         if (call.arg32(1) < kLevel11_0 || call.arg32(1) > kLevel12_2) {
             call.setReturn(hresult::kInvalidArg);
@@ -181,6 +183,37 @@ public:
         }
         const GuestAddr created = com_.create("ID3D12Device", std::make_unique<DeviceObject>());
         call.setReturn(com_.handOver(created, call.arg(2), call.arg(3)));
+    }
+
+    // --- D3D12Interop
+
+    os::ComRuntime& objects() override { return com_; }
+    CommandQueue* queueAt(GuestAddr address) override {
+        const auto* object = com_.tryGet<QueueObject>(address);
+        return object != nullptr ? object->queue.get() : nullptr;
+    }
+    uint32_t removedReason(GuestAddr child) override {
+        return com_.get<DeviceObject>(com_.parentOf(child)).removedReason;
+    }
+    GuestAddr createBackBuffer(GuestAddr queue, ResourcePtr buffer) override {
+        const ResourceDesc& desc = buffer->desc();
+        auto object = std::make_unique<ResourceObject>();
+        object->desc.dimension = static_cast<uint32_t>(desc.dimension);
+        object->desc.alignment = 65536;
+        object->desc.width = desc.width;
+        object->desc.height = desc.height;
+        object->desc.depthOrArraySize = 1;
+        object->desc.mipLevels = 1;
+        object->desc.format = static_cast<uint32_t>(desc.format);
+        object->desc.sample = {1, 0};
+        object->desc.flags = desc.flags;
+        object->heap = {static_cast<uint32_t>(HeapType::Default), 0, 0, 1, 1};
+        object->memory = &memory_;
+        object->resource = std::move(buffer);
+        return com_.create("ID3D12Resource", std::move(object), com_.parentOf(queue));
+    }
+    void setAdapterCheck(std::function<bool(GuestAddr)> isAdapter) override {
+        isAdapter_ = std::move(isAdapter);
     }
 
 private:
@@ -341,7 +374,11 @@ private:
             unimplemented("SetStablePowerState"),
             unimplemented("CreateCommandSignature"),
             unimplemented("GetResourceTiling"),
-            unimplemented("GetAdapterLuid"),
+            {"GetAdapterLuid",
+             [this](HleCall& call) {
+                 com_.self<DeviceObject>(call);
+                 returnStruct(call, device_->adapter().id);
+             }},
         };
         std::move(own.begin(), own.end(), std::back_inserter(methods));
         com_.define({"ID3D12Device", {kIidDevice, kIidObject}, std::move(methods)});
@@ -1331,14 +1368,16 @@ private:
     GuestMemory& memory_;
     std::shared_ptr<Device> device_;
     std::shared_ptr<IShaderTranslator> translator_;
+    std::function<bool(GuestAddr)> isAdapter_;
     std::map<GuestAddr, HeapObject*> descriptorHeaps_;    // By first handle
     std::map<uint64_t, std::weak_ptr<Resource>> buffers_; // By GPU address
 };
 
 } // namespace
 
-void registerD3D12(os::GuestProcess& process, std::shared_ptr<Device> device,
-                   std::shared_ptr<IShaderTranslator> translator) {
+std::shared_ptr<D3D12Interop> registerD3D12(os::GuestProcess& process,
+                                            std::shared_ptr<Device> device,
+                                            std::shared_ptr<IShaderTranslator> translator) {
     // Owned by the dispatch table through this closure, and so destroyed with the process.
     const auto d3d12 =
         std::make_shared<D3D12>(process, std::move(device), std::move(translator));
@@ -1351,6 +1390,7 @@ void registerD3D12(os::GuestProcess& process, std::shared_ptr<Device> device,
         }
         call.setReturn(kDxgiSdkComponentMissing);
     });
+    return d3d12;
 }
 
 } // namespace macx::gpu

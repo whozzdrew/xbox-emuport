@@ -20,10 +20,6 @@ using namespace win32;
 
 constexpr uint64_t kTebLastError = 0x68;
 
-void setLastError(GuestProcess& process, uint32_t error) {
-    process.memory().write<uint32_t>(process.teb() + kTebLastError, error);
-}
-
 std::optional<Prot> protFromPage(uint32_t page) {
     switch (page) {
     case kPageNoAccess: return Prot::None;
@@ -70,7 +66,7 @@ void getStdHandle(GuestProcess& process, HleCall& call) {
     case -11: call.setReturn(kStdoutHandle); return;
     case -12: call.setReturn(kStderrHandle); return;
     default:
-        setLastError(process, kErrorInvalidHandle);
+        process.setLastError(kErrorInvalidHandle);
         call.setReturn(kInvalidHandle);
     }
 }
@@ -84,7 +80,7 @@ void writeOutput(GuestProcess& process, HleCall& call) {
         throw UnimplementedSyscallException("overlapped console output");
     }
     if (!isConsoleOutput(call.arg(0))) {
-        setLastError(process, kErrorInvalidHandle);
+        process.setLastError(kErrorInvalidHandle);
         call.setReturn(0);
         return;
     }
@@ -111,7 +107,7 @@ void heapFree(GuestProcess& process, HleCall& call) {
     if (block != 0 && !process.heap().release(block)) {
         log(LogChannel::Hle, LogLevel::Warning,
             strf("HeapFree of 0x%" PRIx64 ", which is not a live block", block));
-        setLastError(process, kErrorInvalidParameter);
+        process.setLastError(kErrorInvalidParameter);
         call.setReturn(0);
         return;
     }
@@ -141,7 +137,7 @@ void virtualAlloc(GuestProcess& process, HleCall& call) {
         throw UnimplementedSyscallException(strf("VirtualAlloc type 0x%x", type));
     }
     const auto fail = [&](uint32_t error) {
-        setLastError(process, error);
+        process.setLastError(error);
         call.setReturn(0);
     };
     if (size == 0 || type == 0 || !prot || size > GuestMemory::kHighestAddress) {
@@ -181,7 +177,7 @@ void virtualFree(GuestProcess& process, HleCall& call) {
         throw UnimplementedSyscallException("VirtualFree(MEM_DECOMMIT)");
     }
     if (type != kMemRelease || size != 0 || process.virtualAllocations().erase(address) == 0) {
-        setLastError(process, type == kMemRelease && size == 0 ? kErrorInvalidAddress
+        process.setLastError(type == kMemRelease && size == 0 ? kErrorInvalidAddress
                                                               : kErrorInvalidParameter);
         call.setReturn(0);
         return;
@@ -197,13 +193,13 @@ void virtualProtect(GuestProcess& process, HleCall& call) {
     const auto prot = protFromPage(call.arg32(2));
     const auto previous = memory.query(address);
     if (!prot || !previous) {
-        setLastError(process, !prot ? kErrorInvalidParameter : kErrorInvalidAddress);
+        process.setLastError(!prot ? kErrorInvalidParameter : kErrorInvalidAddress);
         call.setReturn(0);
         return;
     }
     memory.write<uint32_t>(oldProtect, pageFromProt(*previous)); // Required to be valid.
     if (!memory.protect(address, call.arg(1), *prot)) {
-        setLastError(process, kErrorInvalidAddress);
+        process.setLastError(kErrorInvalidAddress);
         call.setReturn(0);
         return;
     }
@@ -255,7 +251,7 @@ void registerWin32(GuestProcess& process) {
     kernel32("GetLastError", [p](HleCall& call) {
         call.setReturn(call.memory().read<uint32_t>(p->teb() + kTebLastError));
     });
-    kernel32("SetLastError", [p](HleCall& call) { setLastError(*p, call.arg32(0)); });
+    kernel32("SetLastError", [p](HleCall& call) { p->setLastError(call.arg32(0)); });
     const auto getModuleHandle = [p](HleCall& call) {
         if (call.arg(0) != 0) {
             throw UnimplementedSyscallException("GetModuleHandle with a module name");

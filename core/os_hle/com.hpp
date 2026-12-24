@@ -52,8 +52,8 @@ inline constexpr uint32_t kInvalidArg = 0x80070057;
 class ComObject {
 public:
     virtual ~ComObject() = default;
-    // The guest dropped its last reference, or creation failed. Undo guest-visible effects here rather than in the
-    // destructor, which also runs while the whole process is being torn down.
+    // The guest dropped its last reference, or creation failed. Undo guest-visible effects here
+    // rather than in the destructor, which also runs while the whole process is being torn down.
     virtual void released() {}
 };
 
@@ -95,6 +95,11 @@ public:
     T& self(const HleCall& call) const {
         return get<T>(call.arg(0));
     }
+    // The same, but null instead of a fault.
+    template <typename T>
+    T* tryGet(GuestAddr address) const {
+        return dynamic_cast<T*>(find(address));
+    }
     GuestAddr parentOf(GuestAddr address) const;
 
     // Stores `address` with a new reference in *out if it implements the IID at `iid`.
@@ -102,7 +107,9 @@ public:
     // Hands a newly created object to the guest as a creation function does: queries it for `iid`,
     // then drops the creation reference.
     uint32_t handOver(GuestAddr created, GuestAddr iid, GuestAddr out);
+    void addRef(GuestAddr address) { ++live(address).references; }
     uint32_t release(GuestAddr address);
+    uint32_t references(GuestAddr address) { return live(address).references; }
 
     GuestProcess& process() const { return process_; }
 

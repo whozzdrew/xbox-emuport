@@ -70,6 +70,7 @@ HleDispatcher::HleDispatcher(GuestMemory& memory) : memory_(memory) {
     const std::vector<uint8_t> fill(kMaxSlots * kSlotSize, 0xCC);
     memory_.writeBytes(kSlotBase, fill.data(), fill.size());
     memory_.protect(kSlotBase, kMaxSlots * kSlotSize, Prot::Read | Prot::Exec);
+    guestReturn_ = slotFor("macx!ReturnToHost", "macx!ReturnToHost");
 }
 
 void HleDispatcher::add(std::string_view module, std::string_view name, HleFunction function) {
@@ -118,7 +119,15 @@ std::string HleDispatcher::describe(GuestAddr address) const {
     return address >= kSlotBase && index < slots_.size() ? slots_[index].name : std::string();
 }
 
+void HleCall::callGuest(GuestAddr function, const std::array<uint64_t, 4>& args,
+                        Continuation then) {
+    guestCall_ = GuestCall{function, args, std::move(then)};
+}
+
 cpu::HookAction HleDispatcher::onHostCall(cpu::CpuState& state) {
+    if (state.rip == guestReturn_) {
+        return onGuestReturn(state);
+    }
     const uint64_t offset = state.rip - kSlotBase;
     const uint64_t index = offset / kSlotSize;
     // Read first: a bad stack must fault before the call has side effects.
@@ -137,25 +146,65 @@ cpu::HookAction HleDispatcher::onHostCall(cpu::CpuState& state) {
         throw error;
     }
 
+    return invoke(state, {slot.name, args, returnAddress, state.gpr[cpu::RSP], 0, {}},
+                  slot.function);
+}
+
+cpu::HookAction HleDispatcher::invoke(cpu::CpuState& state, Suspended frame,
+                                      const HleFunction& body) {
     HleCall call(state, memory_);
     try {
-        slot.function(call);
+        body(call);
     } catch (const UnimplementedSyscallException& feature) {
         // An implemented function hit a case it does not cover: report it with the call's details.
-        UnimplementedSyscallException error(slot.name + " [" + feature.function() + "]", args,
-                                            returnAddress);
+        UnimplementedSyscallException error(frame.name + " [" + feature.function() + "]",
+                                            frame.args, frame.returnAddress);
         log(LogChannel::Hle, LogLevel::Error, error.what());
         throw error;
     }
+    if (call.guestCall_) {
+        // Below the suspended call's return address: 32 bytes of home space, the callee's return
+        // address, and padding that keeps RSP + 8 a multiple of 16.
+        HleCall::GuestCall& target = *call.guestCall_;
+        frame.callbackRsp = frame.rsp - 0x30;
+        memory_.write<uint64_t>(frame.callbackRsp, guestReturn_);
+        state.gpr[cpu::RCX] = target.args[0];
+        state.gpr[cpu::RDX] = target.args[1];
+        state.gpr[cpu::R8] = target.args[2];
+        state.gpr[cpu::R9] = target.args[3];
+        state.gpr[cpu::RSP] = frame.callbackRsp;
+        state.rip = target.function;
+        frame.then = std::move(target.then);
+        suspended_.push_back(std::move(frame));
+        return cpu::HookAction::Continue;
+    }
     log(LogChannel::Hle, LogLevel::Debug,
         strf("%s(0x%" PRIx64 ", 0x%" PRIx64 ", 0x%" PRIx64 ", 0x%" PRIx64 ") -> 0x%" PRIx64,
-             slot.name.c_str(), args[0], args[1], args[2], args[3], state.gpr[cpu::RAX]));
+             frame.name.c_str(), frame.args[0], frame.args[1], frame.args[2], frame.args[3],
+             state.gpr[cpu::RAX]));
     if (call.stopped()) {
         return cpu::HookAction::Stop;
     }
-    state.gpr[cpu::RSP] += 8;
-    state.rip = returnAddress;
+    state.gpr[cpu::RSP] = frame.rsp + 8;
+    state.rip = frame.returnAddress;
     return cpu::HookAction::Continue;
+}
+
+cpu::HookAction HleDispatcher::onGuestReturn(cpu::CpuState& state) {
+    // Guest code may have jumped out of inner callbacks with longjmp. Those never return.
+    while (!suspended_.empty() && suspended_.back().callbackRsp + 8 < state.gpr[cpu::RSP]) {
+        suspended_.pop_back();
+    }
+    if (suspended_.empty() || suspended_.back().callbackRsp + 8 != state.gpr[cpu::RSP]) {
+        UnimplementedSyscallException error("return to the host from a call it did not make");
+        log(LogChannel::Hle, LogLevel::Error, error.what());
+        throw error;
+    }
+    Suspended frame = std::move(suspended_.back());
+    suspended_.pop_back();
+    const auto then = std::move(frame.then);
+    const uint64_t result = state.gpr[cpu::RAX];
+    return invoke(state, std::move(frame), [&](HleCall& call) { then(call, result); });
 }
 
 void HleDispatcher::onSyscall(cpu::CpuState& state) {

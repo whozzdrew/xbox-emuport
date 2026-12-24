@@ -167,6 +167,17 @@ public:
     virtual void wait(Fence& fence, uint64_t value) = 0;
 };
 
+struct SwapChainDesc {
+    Format format = Format::R8G8B8A8_Unorm;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t bufferCount = 2;
+    // The size of the window it fills, which decides the aspect ratio on screen. 0 means the size
+    // of the buffers.
+    uint32_t windowWidth = 0;
+    uint32_t windowHeight = 0;
+};
+
 class SwapChain {
 public:
     virtual ~SwapChain() = default;
@@ -175,14 +186,21 @@ public:
     virtual const ResourcePtr& backBuffer(uint32_t index) const = 0;
     // Shows the current back buffer, scaled to fit, and advances to the next. Blocks while the
     // display has no free drawable, which paces the caller to vsync. Returns false if the frame was
-    // dropped because none became free (for instance, the window is hidden).
-    virtual bool present() = 0;
+    // dropped because none became free (for instance, the window is hidden). With `visible` false
+    // it only advances, and returns false.
+    virtual bool present(bool visible) = 0;
+};
+
+struct AdapterInfo {
+    uint64_t id = 0;     // Stays the same while the host is up.
+    uint64_t memory = 0; // Bytes of unified memory that the GPU can use well.
 };
 
 class Device {
 public:
     virtual ~Device() = default;
     virtual std::string name() const = 0;
+    virtual AdapterInfo adapter() const = 0;
 
     virtual ResourcePtr createResource(HeapType heap, const ResourceDesc& desc,
                                        ResourceState initialState) = 0;
@@ -194,8 +212,7 @@ public:
     virtual std::unique_ptr<CommandQueue> createCommandQueue() = 0;
     // `layer` is a CAMetalLayer*, such as an MTKView's layer. It must outlive the swap chain.
     virtual std::unique_ptr<SwapChain> createSwapChain(CommandQueue& queue, void* layer,
-                                                       Format format, uint32_t width,
-                                                       uint32_t height, uint32_t bufferCount) = 0;
+                                                       const SwapChainDesc& desc) = 0;
 
     // Whether shader-visible descriptor heaps can be created.
     virtual bool supportsDescriptorTables() const = 0;
@@ -213,5 +230,9 @@ void validatePipelineDesc(const GraphicsPipelineDesc& desc);
 // The default Metal device. Throws GpuError if there is none. Descriptor
 // tables need tier 2 argument buffers, which every Apple Silicon Mac has.
 std::unique_ptr<Device> createMetalDevice();
+
+// A CAMetalLayer that belongs to no window, for running without one. Frames are really rendered to
+// its drawables, but nobody sees them.
+std::shared_ptr<void> createOffscreenLayer(uint32_t width, uint32_t height);
 
 } // namespace macx::gpu

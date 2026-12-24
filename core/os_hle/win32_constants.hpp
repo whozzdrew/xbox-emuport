@@ -10,6 +10,9 @@ inline constexpr uint32_t kErrorInvalidHandle = 6;
 inline constexpr uint32_t kErrorNotEnoughMemory = 8;
 inline constexpr uint32_t kErrorInvalidParameter = 87;
 inline constexpr uint32_t kErrorInvalidAddress = 487;
+inline constexpr uint32_t kErrorInvalidWindowHandle = 1400;
+inline constexpr uint32_t kErrorCannotFindWindowClass = 1407;
+inline constexpr uint32_t kErrorClassAlreadyExists = 1410;
 
 inline constexpr uint64_t kInvalidHandle = ~uint64_t{0};
 

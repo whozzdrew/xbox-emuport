@@ -149,11 +149,47 @@ private:
     std::vector<gpu::DrawCall>& draws_;
 };
 
+// What a window shows: the last buffer presented, not scaled.
+struct HostScreen {
+    int frames = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> pixels;
+};
+
+class HostSwapChain final : public gpu::SwapChain {
+public:
+    HostSwapChain(std::shared_ptr<HostScreen> screen, std::vector<gpu::ResourcePtr> buffers)
+        : screen_(std::move(screen)), buffers_(std::move(buffers)) {}
+    uint32_t bufferCount() const override { return static_cast<uint32_t>(buffers_.size()); }
+    uint32_t currentBackBufferIndex() const override { return current_; }
+    const gpu::ResourcePtr& backBuffer(uint32_t index) const override { return buffers_.at(index); }
+    bool present(bool visible) override {
+        auto& buffer = static_cast<HostResource&>(*buffers_[current_]);
+        current_ = (current_ + 1) % bufferCount();
+        if (visible) {
+            ++screen_->frames;
+            screen_->width = static_cast<uint32_t>(buffer.desc().width);
+            screen_->height = buffer.desc().height;
+            screen_->pixels = buffer.mip(0);
+        }
+        return visible;
+    }
+
+private:
+    std::shared_ptr<HostScreen> screen_;
+    std::vector<gpu::ResourcePtr> buffers_;
+    uint32_t current_ = 0;
+};
+
 class HostDevice final : public gpu::Device {
 public:
+    static constexpr gpu::AdapterInfo kAdapter{0x1'2345'6789, 8ull << 30};
+    const std::shared_ptr<HostScreen> screen = std::make_shared<HostScreen>();
     std::vector<gpu::DrawCall> draws; // Every draw executed so far.
 
     std::string name() const override { return "test device"; }
+    gpu::AdapterInfo adapter() const override { return kAdapter; }
     gpu::ResourcePtr createResource(gpu::HeapType heap, const gpu::ResourceDesc& desc,
                                     gpu::ResourceState state) override {
         gpu::validateResourceDesc(heap, desc);
@@ -174,9 +210,20 @@ public:
     std::unique_ptr<gpu::CommandQueue> createCommandQueue() override {
         return std::make_unique<HostQueue>(draws);
     }
-    std::unique_ptr<gpu::SwapChain> createSwapChain(gpu::CommandQueue&, void*, gpu::Format,
-                                                    uint32_t, uint32_t, uint32_t) override {
-        throw gpu::UnimplementedGpuFeature("swap chains on the test device");
+    std::unique_ptr<gpu::SwapChain> createSwapChain(gpu::CommandQueue&, void*,
+                                                    const gpu::SwapChainDesc& desc) override {
+        if (desc.format != gpu::Format::R8G8B8A8_Unorm) {
+            throw gpu::UnimplementedGpuFeature("this swap chain format on the test device");
+        }
+        std::vector<gpu::ResourcePtr> buffers;
+        for (uint32_t i = 0; i < desc.bufferCount; ++i) {
+            buffers.push_back(createResource(
+                gpu::HeapType::Default,
+                gpu::ResourceDesc::texture2D(desc.format, desc.width, desc.height,
+                                             gpu::resource_flag::kAllowRenderTarget),
+                gpu::ResourceState::Common));
+        }
+        return std::make_unique<HostSwapChain>(screen, std::move(buffers));
     }
     bool supportsDescriptorTables() const override { return true; }
     void* nativeDevice() const override { return nullptr; }

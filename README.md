@@ -10,19 +10,25 @@ does not decrypt or load retail packages.
 | --- | --- |
 | `core/common` | Guest address space (software MMU), logging |
 | `core/cpu_x86` | Interpreter for integer x86-64 and SSE moves; decoder, disassembler, trace hook |
-| `core/os_hle` | PE32+ loader, TEB/PEB, HLE dispatch, a small set of kernel32/ntdll functions, `XInputGetState`, XAudio2, COM objects |
+| `core/os_hle` | PE32+ loader, TEB/PEB, HLE dispatch, a small set of kernel32/ntdll functions, `XInputGetState`, `user32.dll` windows and messages, XAudio2, COM objects |
 | `core/io_audio_input` | GameController to XInput/GameInput bridge; PCM mixer; `AVAudioEngine` sink |
-| `core/gpu_dx12_metal` | `d3d12.dll` COM interfaces over a Direct3D 12 style device, command lists, descriptor heaps and swap chain on Metal 3 |
+| `core/gpu_dx12_metal` | `d3d12.dll` and `dxgi.dll` COM interfaces over a Direct3D 12 style device, command lists, descriptor heaps and swap chain on Metal 3 |
 | `app/macos_ui` | MacX.app: viewport, debug console, registers, run/pause/step/reset |
 
-**Guest programs can use the GPU and play sound, but cannot draw triangles or show a picture yet.**
+**Guest programs can open a window, clear and copy to it with the GPU, and play sound. They cannot
+draw triangles yet.**
 
 - Direct3D 12: devices, direct/compute/copy queues, command lists, buffers and 2D textures, clears,
   copies, barriers, fences, descriptor heaps and root signatures. `CreateGraphicsPipelineState`
   parses the shader containers and then stops, because nothing translates DXIL or DXBC to Metal:
   `IShaderTranslator` in `core/gpu_dx12_metal/shader_translator.hpp` is where that will go. Compute,
   unordered access, multisampling, queries and bundles are not implemented.
-- DXGI is not implemented, so there are no guest swap chains and the viewport stays empty.
+- DXGI: factories, the adapter, and flip-model swap chains for a window, shown in the viewport.
+  Presents always wait for vsync. Only one swap chain can be on screen, and exclusive fullscreen,
+  HDR and frame latency waitable objects are not implemented.
+- Windows: classes, window procedures and the message loop. Windows have no frame and get no
+  keyboard or mouse input. Win32 events are not implemented, so wait for a fence with
+  `SetEventOnCompletion(value, nullptr)`.
 - XAudio2: PCM source voices (8 to 32-bit and float, mono or stereo) with loops, volume and
   frequency ratio. Voice callbacks, submix voices, effects and compressed formats are not
   implemented.
@@ -59,16 +65,18 @@ samples/hello/build.sh build
 build/macx-run --verbose build/hello.exe
 ```
 
-`samples/gdk` has a Direct3D 12 and an XAudio2 program, written against the public mingw-w64 headers:
+`samples/gdk` has Direct3D 12, DXGI and XAudio2 programs, written against the public mingw-w64 headers:
 
 ```sh
 brew install mingw-w64
 samples/gdk/build.sh build
 build/macx-run build/d3d12_clear.exe
+build/macx-run build/dxgi_window.exe
 build/macx-run build/xaudio2_tone.exe
 ```
 
-`macx-run` gives guests the GPU and the audio output on macOS only. `--trace` logs every instruction and `--max-instructions N` bounds the run. In the app, use
+`macx-run` gives guests the GPU and the audio output on macOS only. It has no window, so load
+`dxgi_window.exe` in MacX.app to see it. `--trace` logs every instruction and `--max-instructions N` bounds the run. In the app, use
 File → Load Homebrew PE32+ (.exe).
 
 ## Shader binding convention
@@ -88,6 +96,8 @@ N is `[[attribute(N)]]`. A descriptor table is an array of 24-byte entries (`Des
 - **Guest COM objects are host objects behind guest vtables.** Vtable entries are HLE slots like
   imports, and reference counts live on the host. `test_samples` runs programs compiled from the
   mingw-w64 headers, which checks the vtable order and structure layouts independently.
+- **The host can call guest code.** Window procedures run on the interpreter like any other guest
+  code, on the stack of the call that needs them, so pausing and stepping work inside them.
 - **`Map` does not copy.** The guest's page table points at the Metal buffer itself.
 - **Command lists are planned before Metal sees them.** Recording validates state and groups draws
   into render passes, turning clears into load actions. That part is portable and tested on Linux;

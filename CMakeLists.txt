@@ -84,6 +84,7 @@ macx_add_library(macx_os_hle
   core/os_hle/guest_process.cpp
   core/os_hle/hle_dispatch.cpp
   core/os_hle/pe_loader.cpp
+  core/os_hle/user32_api.cpp
   core/os_hle/win32_api.cpp
   core/os_hle/xaudio2_api.cpp
   core/os_hle/xinput_api.cpp)
@@ -100,7 +101,8 @@ target_link_libraries(macx_gpu_frontend PUBLIC macx_common)
 
 # The guest-facing COM interfaces on top of it.
 macx_add_library(macx_d3d12_com
-  core/gpu_dx12_metal/d3d12_com.cpp)
+  core/gpu_dx12_metal/d3d12_com.cpp
+  core/gpu_dx12_metal/dxgi_com.cpp)
 target_link_libraries(macx_d3d12_com PUBLIC macx_gpu_frontend macx_os_hle)
 
 macx_add_library(macx_session
@@ -139,12 +141,12 @@ if(APPLE)
     app/session/host_devices.cpp)
   target_include_directories(macx_host_devices PUBLIC ${PROJECT_SOURCE_DIR})
   target_link_libraries(macx_host_devices
-    PUBLIC macx_os_hle macx_gpu_frontend
-    PRIVATE macx_d3d12_com macx_gpu_dx12_metal macx_io_audio_input)
+    PUBLIC macx_os_hle macx_d3d12_com
+    PRIVATE macx_gpu_dx12_metal macx_io_audio_input)
 
   # On macOS the headless runner gives guests the GPU and the audio output.
   target_compile_definitions(macx-run PRIVATE MACX_HOST_DEVICES)
-  target_link_libraries(macx-run PRIVATE macx_host_devices)
+  target_link_libraries(macx-run PRIVATE macx_host_devices macx_gpu_dx12_metal)
 
   macx_add_library(macx_app_bridge
     app/bridge/MXEmulator.mm)
@@ -198,9 +200,12 @@ if(BUILD_TESTING)
   macx_add_test(test_audio_ring_buffer tests/test_audio_ring_buffer.cpp macx_common Threads::Threads)
   macx_add_test(test_audio_mixer tests/test_audio_mixer.cpp macx_audio)
   macx_add_test(test_com tests/test_com.cpp macx_os_hle)
+  macx_add_test(test_user32 tests/test_user32.cpp macx_os_hle)
   macx_add_test(test_xaudio2 tests/test_xaudio2.cpp macx_os_hle)
   macx_add_test(test_shader_container tests/test_shader_container.cpp macx_gpu_frontend)
   macx_add_test(test_d3d12_com tests/test_d3d12_com.cpp macx_d3d12_com)
+  macx_add_test(test_viewport tests/test_viewport.cpp macx_common Threads::Threads)
+  macx_add_test(test_dxgi tests/test_dxgi.cpp macx_d3d12_com)
   macx_add_test(test_session tests/test_session.cpp macx_session)
 
   add_executable(test_samples tests/test_samples.cpp)
@@ -208,7 +213,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_samples PRIVATE macx_d3d12_com)
   find_program(MACX_MINGW_CXX x86_64-w64-mingw32-g++)
   if(MACX_MINGW_CXX)
-    set(samples ${CMAKE_BINARY_DIR}/d3d12_clear.exe ${CMAKE_BINARY_DIR}/xaudio2_tone.exe)
+    set(samples ${CMAKE_BINARY_DIR}/d3d12_clear.exe ${CMAKE_BINARY_DIR}/xaudio2_tone.exe
+      ${CMAKE_BINARY_DIR}/dxgi_window.exe)
     file(GLOB sample_sources CONFIGURE_DEPENDS samples/gdk/*)
     add_custom_command(OUTPUT ${samples}
       COMMAND ${PROJECT_SOURCE_DIR}/samples/gdk/build.sh ${CMAKE_BINARY_DIR}
@@ -229,6 +235,15 @@ if(BUILD_TESTING)
     macx_add_test(test_metal_device tests/test_metal_device.mm macx_gpu_dx12_metal macx_d3d12_com
       ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK})
     target_compile_options(test_metal_device PRIVATE -fobjc-arc)
+    # Takes a sample as its argument, so without the mingw-w64 compiler it has to be run by hand.
+    add_executable(test_app_bridge tests/test_app_bridge.mm)
+    target_include_directories(test_app_bridge PRIVATE ${PROJECT_SOURCE_DIR})
+    target_compile_options(test_app_bridge PRIVATE -fobjc-arc)
+    target_link_libraries(test_app_bridge PRIVATE macx_app_bridge
+      ${FOUNDATION_FRAMEWORK} ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK})
+    if(MACX_MINGW_CXX)
+      add_test(NAME test_app_bridge COMMAND test_app_bridge ${CMAKE_BINARY_DIR}/dxgi_window.exe)
+    endif()
     set_tests_properties(test_metal_device PROPERTIES
       SKIP_RETURN_CODE 77 # No usable GPU, as on some virtual machines.
       ENVIRONMENT "MTL_DEBUG_LAYER=1")

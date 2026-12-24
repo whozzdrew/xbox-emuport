@@ -4,6 +4,8 @@
 #include "gpu_dx12_metal/test_scene.hpp"
 #include "tests/check.hpp"
 #include "tests/d3d12_guest_suite.hpp"
+#include "tests/dxgi_guest_suite.hpp"
+#include "tests/recording_layer.h"
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -167,8 +169,9 @@ void testSwapChain(Device& device) {
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.drawableSize = CGSizeMake(320, 200);
     const auto queue = device.createCommandQueue();
-    const auto swapChain = device.createSwapChain(*queue, (__bridge void*)layer,
-                                                  Format::R8G8B8A8_Unorm, kSize, kSize, 3);
+    const auto swapChain =
+        device.createSwapChain(*queue, (__bridge void*)layer,
+                               {.width = kSize, .height = kSize, .bufferCount = 3});
     const auto rtvs = device.createDescriptorHeap(DescriptorHeapType::Rtv, 3, false);
     std::optional<TestScene> scene;
     if (device.supportsDescriptorTables()) {
@@ -191,13 +194,50 @@ void testSwapChain(Device& device) {
         list.resourceBarrier(target, ResourceState::RenderTarget, ResourceState::Common);
         list.close();
         queue->execute(list);
-        shown += swapChain->present() ? 1 : 0;
+        shown += swapChain->present(true) ? 1 : 0;
     }
     std::printf("swap chain: %d of 6 frames presented\n", shown);
     CHECK(shown > 0);
     const auto fence = device.createFence(0);
     queue->signal(*fence, 1);
     CHECK(fence->wait(1, 10000));
+}
+
+// Guest swap chains, checked by reading what the layer showed.
+void testGuestSwapChain(const std::shared_ptr<Device>& device) {
+    // Wider than the guest's 320x180 window, so 22 pixels stay black on the left and right.
+    constexpr uint32_t kLayerWidth = 400;
+    constexpr uint32_t kLayerHeight = 200;
+    MXRecordingLayer* layer = [MXRecordingLayer layer];
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = NO; // To read it back.
+    layer.drawableSize = CGSizeMake(kLayerWidth, kLayerHeight);
+    const auto openSurface = [layer](uint32_t, uint32_t) {
+        return std::shared_ptr<void>((__bridge void*)layer, [](void*) {}); // Outlives the suite.
+    };
+    int shown = 0;
+    test::DxgiGuestSuite suite(device, openSurface, [&](const std::array<float, 4>& color) {
+        ++shown;
+        const std::vector<uint8_t> pixels = MXReadBack(layer.lastDrawable.texture);
+        const auto is = [&](uint32_t x, uint32_t y, const std::array<float, 4>& expected) {
+            const uint8_t* bgra = pixels.data() + (size_t{y} * kLayerWidth + x) * 4;
+            const bool matches = bgra[0] == std::lround(expected[2] * 255) &&
+                                 bgra[1] == std::lround(expected[1] * 255) &&
+                                 bgra[2] == std::lround(expected[0] * 255) && bgra[3] == 255;
+            if (!matches) {
+                std::fprintf(stderr, "frame %d: pixel (%u, %u) is BGRA %d %d %d %d\n", shown, x, y,
+                             bgra[0], bgra[1], bgra[2], bgra[3]);
+            }
+            return matches;
+        };
+        CHECK(pixels.size() == size_t{kLayerWidth} * kLayerHeight * 4);
+        CHECK(is(kLayerWidth / 2, kLayerHeight / 2, color));
+        CHECK(is(25, 2, color) && is(374, 197, color)); // Fills the window, whatever its size.
+        CHECK(is(19, 100, {0, 0, 0, 1}) && is(380, 100, {0, 0, 0, 1}));
+    });
+    suite.run();
+    std::printf("guest swap chain: %d frames read back from the layer\n", shown);
+    CHECK(shown == 7);
 }
 
 } // namespace
@@ -240,6 +280,7 @@ int main() {
         test::D3D12GuestSuite suite(device);
         suite.run();
         suite.testDraw(true);
+        testGuestSwapChain(device);
     }
     return test::testResult();
 }

@@ -1,4 +1,6 @@
+import MacXBridge
 import MetalKit
+import QuartzCore
 import SwiftUI
 
 /// Hosts the CAMetalLayer that swap chains present to. The emulator draws from its own thread, so
@@ -13,7 +15,7 @@ struct ViewportView: NSViewRepresentable {
         view.autoResizeDrawable = true
         view.colorPixelFormat = .bgra8Unorm
         view.layer?.backgroundColor = .black
-        model.viewportLayer = view.layer as? CAMetalLayer
+        model.emulator.viewportLayer = view.layer as? CAMetalLayer
         return view
     }
 

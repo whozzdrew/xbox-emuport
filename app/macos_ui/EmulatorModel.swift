@@ -1,5 +1,4 @@
 import MacXBridge
-import QuartzCore
 import SwiftUI
 
 struct Register: Identifiable {
@@ -26,8 +25,6 @@ final class EmulatorModel: ObservableObject {
     ]
 
     let emulator = MXEmulator()
-    /// The viewport's layer, once it exists.
-    weak var viewportLayer: CAMetalLayer?
 
     @Published private(set) var state = MXRunState.empty
     @Published private(set) var status = ""
@@ -36,6 +33,7 @@ final class EmulatorModel: ObservableObject {
     @Published private(set) var registers: [Register] = []
     @Published private(set) var lines: [ConsoleLine] = []
     @Published private(set) var isRenderingTestScene = false
+    @Published private(set) var isGuestPresenting = false
     @Published var isChoosingFile = false
     @Published var errorMessage: String?
 
@@ -95,10 +93,10 @@ final class EmulatorModel: ObservableObject {
 
     func setTestScene(_ enabled: Bool) {
         attempt {
-            if !enabled {
+            if enabled {
+                try emulator.startTestScene()
+            } else {
                 emulator.stopTestScene()
-            } else if let layer = viewportLayer {
-                try emulator.startTestScene(in: layer)
             }
         }
     }
@@ -125,6 +123,9 @@ final class EmulatorModel: ObservableObject {
         append(emulator.drainLog())
         if isRenderingTestScene != emulator.isRenderingTestScene {
             isRenderingTestScene = emulator.isRenderingTestScene
+        }
+        if isGuestPresenting != emulator.isGuestPresenting {
+            isGuestPresenting = emulator.isGuestPresenting
         }
     }
 

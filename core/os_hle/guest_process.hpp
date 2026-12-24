@@ -48,6 +48,8 @@ public:
     const LoadedImage& image() const { return image_; }
     GuestAddr teb() const { return teb_; }
     GuestAddr peb() const { return peb_; }
+    // What GetLastError returns. Needs a loaded image, whose thread it belongs to.
+    void setLastError(uint32_t error);
     // Bases of live VirtualAlloc reservations.
     std::set<GuestAddr>& virtualAllocations() { return virtualAllocations_; }
 

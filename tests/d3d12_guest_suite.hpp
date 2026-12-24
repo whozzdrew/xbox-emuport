@@ -55,7 +55,7 @@ enum : size_t {
     CreateConstantBufferView = 17, CreateShaderResourceView = 18, CreateRenderTargetView = 20,
     CreateDepthStencilView = 21, CreateSampler = 22, CopyDescriptorsSimple = 24,
     CreateCommittedResource = 27, CreateFence = 36, GetDeviceRemovedReason = 37,
-    GetCopyableFootprints = 38, GetAdapterLuid = 43,
+    GetCopyableFootprints = 38, GetResourceTiling = 42, GetAdapterLuid = 43,
 };
 }
 namespace queue_slot {
@@ -272,7 +272,7 @@ private:
         CHECK(create(0, 0x9100, iid, g.out) == kInvalidArg);
         CHECK(create(0, 0xC100, g.call.put(kIidFence), g.out) == os::hresult::kNoInterface);
         CHECK(g.result() == 0);
-        CHECK(contains(boundary([&] { create(0x1000, 0xC000, iid, g.out); }), "adapter"));
+        CHECK(create(0x1000, 0xC000, iid, g.out) == kInvalidArg); // Not a DXGI adapter
         CHECK(g.call.import("d3d12.dll", "D3D12GetDebugInterface", {iid, g.out}) == 0x887A002D);
 
         CHECK(g.call.method(7, {g.device}) == 1); // GetNodeCount
@@ -424,8 +424,10 @@ private:
                            g.call.method(device_slot::CreateComputePipelineState, {g.device});
                        }),
                        "ID3D12Device::CreateComputePipelineState"));
-        CHECK(contains(boundary([&] { g.call.method(device_slot::GetAdapterLuid, {g.device}); }),
-                       "ID3D12Device::GetAdapterLuid"));
+        CHECK(contains(boundary([&] { g.call.method(device_slot::GetResourceTiling, {g.device}); }),
+                       "ID3D12Device::GetResourceTiling"));
+        CHECK(g.call.method(device_slot::GetAdapterLuid, {g.device, g.out}) == g.out);
+        CHECK(g.memory.read<uint64_t>(g.out) == device_->adapter().id);
         CHECK(contains(boundary([&] { g.call.method(list_slot::ExecuteIndirect, {g.list}); }),
                        "ID3D12GraphicsCommandList::ExecuteIndirect"));
         abi::ResourceDesc desc = textureDesc(gpu::Format::R8G8B8A8_Unorm, 0);

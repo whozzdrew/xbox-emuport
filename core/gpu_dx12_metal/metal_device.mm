@@ -758,8 +758,10 @@ fragment float4 presentFragment(Varyings in [[stage_in]], texture2d<float> image
 class MetalSwapChain final : public SwapChain {
 public:
     MetalSwapChain(id<MTLDevice> device, id<MTLCommandQueue> queue, CAMetalLayer* layer,
-                   std::vector<ResourcePtr> buffers)
-        : queue_(queue), layer_(layer), buffers_(std::move(buffers)) {
+                   const SwapChainDesc& desc, std::vector<ResourcePtr> buffers)
+        : queue_(queue), layer_(layer), buffers_(std::move(buffers)),
+          windowWidth_(desc.windowWidth != 0 ? desc.windowWidth : desc.width),
+          windowHeight_(desc.windowHeight != 0 ? desc.windowHeight : desc.height) {
         layer.device = device;
         MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
         d.vertexFunction = compileFunction(device, {kPresentShader, "presentVertex", {}});
@@ -776,9 +778,12 @@ public:
     uint32_t currentBackBufferIndex() const override { return current_; }
     const ResourcePtr& backBuffer(uint32_t index) const override { return buffers_.at(index); }
 
-    bool present() override {
+    bool present(bool visible) override {
         const id<MTLTexture> image = metal(buffers_[current_]).texture();
         current_ = (current_ + 1) % bufferCount();
+        if (!visible) {
+            return false;
+        }
         @autoreleasepool {
             const id<CAMetalDrawable> drawable = [layer_ nextDrawable];
             if (drawable == nil) {
@@ -792,11 +797,10 @@ public:
 
             const auto targetWidth = static_cast<double>(drawable.texture.width);
             const auto targetHeight = static_cast<double>(drawable.texture.height);
-            const auto imageWidth = static_cast<double>(image.width);
-            const auto imageHeight = static_cast<double>(image.height);
-            const double scale = std::min(targetWidth / imageWidth, targetHeight / imageHeight);
-            const double width = imageWidth * scale;
-            const double height = imageHeight * scale;
+            const double scale =
+                std::min(targetWidth / windowWidth_, targetHeight / windowHeight_);
+            const double width = windowWidth_ * scale;
+            const double height = windowHeight_ * scale;
 
             const id<MTLCommandBuffer> commands = [queue_ commandBuffer];
             const id<MTLRenderCommandEncoder> encoder =
@@ -818,6 +822,8 @@ private:
     CAMetalLayer* layer_;
     id<MTLRenderPipelineState> pipeline_ = nil;
     std::vector<ResourcePtr> buffers_;
+    double windowWidth_;
+    double windowHeight_;
     uint32_t current_ = 0;
 };
 
@@ -832,6 +838,9 @@ public:
     }
 
     std::string name() const override { return device_.name.UTF8String; }
+    AdapterInfo adapter() const override {
+        return {device_.registryID, device_.recommendedMaxWorkingSetSize};
+    }
     bool supportsDescriptorTables() const override {
         return device_.argumentBuffersSupport == MTLArgumentBuffersTier2;
     }
@@ -866,27 +875,27 @@ public:
         return std::make_unique<MetalCommandQueue>(device_, addresses_, logging_);
     }
 
-    std::unique_ptr<SwapChain> createSwapChain(CommandQueue& queue, void* layer, Format format,
-                                               uint32_t width, uint32_t height,
-                                               uint32_t bufferCount) override {
-        if (format != Format::R8G8B8A8_Unorm && format != Format::B8G8R8A8_Unorm &&
-            format != Format::R10G10B10A2_Unorm) {
+    std::unique_ptr<SwapChain> createSwapChain(CommandQueue& queue, void* layer,
+                                               const SwapChainDesc& desc) override {
+        if (desc.format != Format::R8G8B8A8_Unorm && desc.format != Format::B8G8R8A8_Unorm &&
+            desc.format != Format::R10G10B10A2_Unorm) {
             throw UnimplementedGpuFeature("HDR swap chain formats");
         }
-        if (layer == nullptr || bufferCount < 2 || bufferCount > 16) {
+        if (layer == nullptr || desc.bufferCount < 2 || desc.bufferCount > 16) {
             throw GpuError("a swap chain needs a layer and 2 to 16 buffers");
         }
         std::vector<ResourcePtr> buffers;
-        for (uint32_t i = 0; i < bufferCount; ++i) {
+        for (uint32_t i = 0; i < desc.bufferCount; ++i) {
             buffers.push_back(createResource(
                 HeapType::Default,
-                ResourceDesc::texture2D(format, width, height, resource_flag::kAllowRenderTarget),
+                ResourceDesc::texture2D(desc.format, desc.width, desc.height,
+                                        resource_flag::kAllowRenderTarget),
                 ResourceState::Common));
         }
         @autoreleasepool {
             return std::make_unique<MetalSwapChain>(
                 device_, static_cast<MetalCommandQueue&>(queue).native(),
-                (__bridge CAMetalLayer*)layer, std::move(buffers));
+                (__bridge CAMetalLayer*)layer, desc, std::move(buffers));
         }
     }
 
@@ -901,6 +910,15 @@ private:
 std::unique_ptr<Device> createMetalDevice() {
     @autoreleasepool {
         return std::make_unique<MetalDevice>();
+    }
+}
+
+std::shared_ptr<void> createOffscreenLayer(uint32_t width, uint32_t height) {
+    @autoreleasepool {
+        CAMetalLayer* layer = [CAMetalLayer layer];
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.drawableSize = CGSizeMake(width, height);
+        return {const_cast<void*>(CFBridgingRetain(layer)), [](void* object) { CFRelease(object); }};
     }
 }
 

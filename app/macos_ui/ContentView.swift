@@ -47,11 +47,13 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var viewportMessage: some View {
-        if !model.isRenderingTestScene {
+        if !model.isRenderingTestScene && !model.isGuestPresenting {
             Text(model.state == .empty
                 ? "Load a homebrew PE32+ executable to begin"
-                : "No graphics output: guest swap chains (DXGI) are not implemented yet")
+                : "No graphics output: the program has no swap chain")
                 .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(.black) // Covers the last frame of a program that ended.
         }
     }
 

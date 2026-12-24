@@ -18,6 +18,8 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace macx::os {
 
@@ -52,14 +54,29 @@ public:
     cpu::CpuState& cpu() { return cpu_; }
     GuestMemory& memory() { return memory_; }
 
+    // Calls guest code, such as a window procedure. It runs after the current function returns;
+    // `then` runs once the guest code has returned, with its RAX, and completes the original call:
+    // it sets the return value or calls guest code again. By then the argument registers are gone,
+    // so `then` must capture the arguments it needs.
+    using Continuation = std::function<void(HleCall&, uint64_t result)>;
+    void callGuest(GuestAddr function, const std::array<uint64_t, 4>& args, Continuation then);
+
     // Ends guest execution after this call instead of returning to the guest.
     void stop() { stopped_ = true; }
     bool stopped() const { return stopped_; }
 
 private:
+    friend class HleDispatcher;
+    struct GuestCall {
+        GuestAddr function;
+        std::array<uint64_t, 4> args;
+        Continuation then;
+    };
+
     cpu::CpuState& cpu_;
     GuestMemory& memory_;
     bool stopped_ = false;
+    std::optional<GuestCall> guestCall_;
 };
 
 using HleFunction = std::function<void(HleCall&)>;
@@ -95,6 +112,18 @@ private:
         HleFunction function; // Empty if unimplemented.
     };
 
+    // A call waiting for guest code that it called.
+    struct Suspended {
+        std::string name;
+        std::array<uint64_t, 4> args;
+        GuestAddr returnAddress;
+        GuestAddr rsp;         // At the entry of the suspended call.
+        GuestAddr callbackRsp; // At the entry of the guest code.
+        HleCall::Continuation then;
+    };
+
+    cpu::HookAction invoke(cpu::CpuState& state, Suspended frame, const HleFunction& body);
+    cpu::HookAction onGuestReturn(cpu::CpuState& state);
     GuestAddr slotFor(const std::string& key, const std::string& displayName);
     cpu::HookAction onHostCall(cpu::CpuState& state);
     [[noreturn]] void onSyscall(cpu::CpuState& state);
@@ -103,6 +132,8 @@ private:
     std::unordered_map<std::string, HleFunction> functions_;
     std::unordered_map<std::string, GuestAddr> addresses_;
     std::deque<Slot> slots_; // Not a vector: functions may add slots while one of them runs.
+    GuestAddr guestReturn_ = 0; // The slot that guest code called by the host returns to.
+    std::vector<Suspended> suspended_;
 };
 
 } // namespace macx::os

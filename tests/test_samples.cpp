@@ -1,8 +1,9 @@
 // Runs the compiled samples in samples/gdk on the interpreter. They are built from the public
 // mingw-w64 headers, so they check vtable orders and structure layouts independently of this code.
-// Usage: test_samples d3d12_clear.exe xaudio2_tone.exe
+// Usage: test_samples d3d12_clear.exe xaudio2_tone.exe dxgi_window.exe
 #include "common/log.hpp"
 #include "gpu_dx12_metal/d3d12_com.hpp"
+#include "gpu_dx12_metal/dxgi_com.hpp"
 #include "io_audio_input/audio_ring_buffer.hpp"
 #include "os_hle/xaudio2_api.hpp"
 #include "tests/check.hpp"
@@ -57,6 +58,7 @@ struct Outcome {
     std::string output;
     std::optional<uint32_t> exitCode;
     std::vector<float> audio;
+    test::HostScreen screen;
 };
 
 Outcome run(const char* path) {
@@ -64,14 +66,17 @@ Outcome run(const char* path) {
     {
         os::GuestProcess process;
         process.setConsoleSink([&](std::string_view text) { outcome.output += text; });
-        gpu::registerD3D12(process, std::make_shared<test::HostDevice>(),
-                           gpu::makeShaderTranslator());
+        const auto device = std::make_shared<test::HostDevice>();
+        const auto d3d12 = gpu::registerD3D12(process, device, gpu::makeShaderTranslator());
+        gpu::registerDxgi(process, device, d3d12, os::registerUser32(process),
+                          [](uint32_t, uint32_t) { return std::make_shared<int>(); });
         os::registerXAudio2(process, [&](uint32_t, uint32_t) {
             return std::make_unique<CapturingOutput>(outcome.audio);
         });
         process.load(os::PeFile::open(path));
         const cpu::StopInfo stop = process.run();
         outcome.exitCode = process.exitCode();
+        outcome.screen = *device->screen;
         std::printf("%s: %s", path, outcome.output.c_str());
         if (!outcome.exitCode) {
             std::printf("stopped: %s\n", stop.detail.c_str());
@@ -83,13 +88,22 @@ Outcome run(const char* path) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::fprintf(stderr, "usage: test_samples d3d12_clear.exe xaudio2_tone.exe\n");
+    if (argc != 4) {
+        std::fprintf(stderr, "usage: test_samples d3d12_clear.exe xaudio2_tone.exe dxgi_window.exe\n");
         return 2;
     }
     const Outcome clear = run(argv[1]);
     CHECK(clear.exitCode == 0u);
     CHECK(clear.output.find("all pixels correct") != std::string::npos);
+
+    const Outcome window = run(argv[3]);
+    CHECK(window.exitCode == 0u);
+    CHECK(window.output.find("presented every frame") != std::string::npos);
+    // The last ten frames are magenta, in buffers that were resized halfway.
+    CHECK(window.screen.frames == 180 && window.screen.width == 320 && window.screen.height == 180);
+    const std::vector<uint8_t>& pixels = window.screen.pixels;
+    CHECK(pixels.size() == 320 * 180 * 4 && pixels[0] == 255 && pixels[1] == 0 &&
+          pixels[2] == 255 && pixels.back() == 255);
 
     const Outcome tone = run(argv[2]);
     CHECK(tone.exitCode == 0u);

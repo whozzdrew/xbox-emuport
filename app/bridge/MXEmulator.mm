@@ -6,6 +6,7 @@
 #include "app/session/emulator_session.hpp"
 #include "app/session/host_devices.hpp"
 #include "app/session/log_buffer.hpp"
+#include "app/session/viewport.hpp"
 #include "common/log.hpp"
 #include "gpu_dx12_metal/test_scene.hpp"
 #include "io_audio_input/audio_sink.hpp"
@@ -61,13 +62,17 @@ BOOL guarded(NSError** error, Body body) {
     }
 }
 
-// Renders the graphics layer's test scene to a layer on its own thread, paced by the display.
+// Renders the graphics layer's test scene to the viewport on its own thread, paced by the display.
+// Gives the viewport up when the guest wants it.
 class TestScenePlayer {
 public:
-    TestScenePlayer(gpu::Device& device, CAMetalLayer* layer)
-        : queue_(device.createCommandQueue()),
-          swapChain_(device.createSwapChain(*queue_, (__bridge void*)layer, kFormat, kWidth,
-                                            kHeight, kBuffers)),
+    TestScenePlayer(gpu::Device& device, app::Viewport& viewport)
+        : viewport_(viewport), surface_(acquire(viewport)), queue_(device.createCommandQueue()),
+          swapChain_(device.createSwapChain(*queue_, surface_.get(),
+                                            {.format = kFormat,
+                                             .width = kWidth,
+                                             .height = kHeight,
+                                             .bufferCount = kBuffers})),
           rtvs_(device.createDescriptorHeap(gpu::DescriptorHeapType::Rtv, kBuffers, false)),
           scene_(device, kFormat, kWidth, kHeight) {
         for (uint32_t i = 0; i < kBuffers; ++i) {
@@ -82,17 +87,27 @@ public:
     TestScenePlayer(const TestScenePlayer&) = delete;
     TestScenePlayer& operator=(const TestScenePlayer&) = delete;
 
+    bool finished() const { return finished_; }
+
 private:
     static constexpr gpu::Format kFormat = gpu::Format::R8G8B8A8_Unorm;
     static constexpr uint32_t kWidth = 1280;
     static constexpr uint32_t kHeight = 720;
     static constexpr uint32_t kBuffers = 3;
 
+    static std::shared_ptr<void> acquire(app::Viewport& viewport) {
+        std::shared_ptr<void> surface = viewport.acquireForSelfTest();
+        if (!surface) {
+            throw gpu::GpuError("the guest program is using the viewport");
+        }
+        return surface;
+    }
+
     void loop() {
         using Clock = std::chrono::steady_clock;
         const auto start = Clock::now();
         try {
-            while (!stop_) {
+            while (!stop_ && !viewport_.guestWantsIt()) {
                 const std::chrono::duration<float> elapsed = Clock::now() - start;
                 const uint32_t index = swapChain_->currentBackBufferIndex();
                 const gpu::ResourcePtr& target = swapChain_->backBuffer(index);
@@ -104,19 +119,25 @@ private:
                                       gpu::ResourceState::Common);
                 list_.close();
                 queue_->execute(list_);
-                swapChain_->present();
+                swapChain_->present(true);
             }
         } catch (const std::exception& error) {
             log(LogChannel::Gpu, LogLevel::Error, error.what());
         }
+        swapChain_.reset();
+        finished_ = true;
+        surface_.reset(); // Last: the guest may be waiting for it.
     }
 
+    app::Viewport& viewport_;
+    std::shared_ptr<void> surface_;
     std::unique_ptr<gpu::CommandQueue> queue_;
     std::unique_ptr<gpu::SwapChain> swapChain_;
     gpu::DescriptorHeapPtr rtvs_;
     gpu::TestScene scene_;
     gpu::CommandList list_;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> finished_{false};
     std::thread thread_;
 };
 
@@ -166,6 +187,7 @@ static_assert(static_cast<int>(app::EmulatorSession::State::Finished) == MXRunSt
     std::shared_ptr<app::LogBuffer> _log;
     std::shared_ptr<input::XInputBridge> _controllers;
     std::shared_ptr<gpu::Device> _device;
+    std::shared_ptr<app::Viewport> _viewport;
     std::unique_ptr<audio::AudioSink> _audio;
     std::unique_ptr<TestScenePlayer> _testScene;
     std::unique_ptr<app::EmulatorSession> _session;
@@ -179,9 +201,13 @@ static_assert(static_cast<int>(app::EmulatorSession::State::Finished) == MXRunSt
         });
         _controllers = std::make_shared<input::XInputBridge>();
         _device = app::openMetalDevice();
+        _viewport = std::make_shared<app::Viewport>();
         _session = std::make_unique<app::EmulatorSession>(
-            [controllers = _controllers, device = _device](os::GuestProcess& process) {
-                app::addHostDevices(process, device);
+            [controllers = _controllers, device = _device,
+             viewport = _viewport](os::GuestProcess& process) {
+                app::addHostDevices(process, device, [viewport](uint32_t, uint32_t) {
+                    return viewport->acquireForGuest();
+                });
                 os::registerXInput(process.hle(),
                                    [controllers](uint32_t user, input::XINPUT_STATE& state) {
                                        return controllers->getState(user, state);
@@ -220,6 +246,18 @@ static_assert(static_cast<int>(app::EmulatorSession::State::Finished) == MXRunSt
     return _device ? (__bridge id<MTLDevice>)_device->nativeDevice() : nil;
 }
 
+- (void)setViewportLayer:(CAMetalLayer*)layer {
+    _viewportLayer = layer;
+    _viewport->setLayer(layer == nil
+                            ? nullptr
+                            : std::shared_ptr<void>(const_cast<void*>(CFBridgingRetain(layer)),
+                                                    [](void* object) { CFRelease(object); }));
+}
+
+- (BOOL)isGuestPresenting {
+    return _viewport->guestWantsIt();
+}
+
 - (BOOL)loadExecutableAtURL:(NSURL*)url error:(NSError**)error {
     return guarded(error, [&] { _session->load(std::string(url.fileSystemRepresentation)); });
 }
@@ -250,16 +288,16 @@ static_assert(static_cast<int>(app::EmulatorSession::State::Finished) == MXRunSt
 }
 
 - (BOOL)isRenderingTestScene {
-    return _testScene != nullptr;
+    return _testScene != nullptr && !_testScene->finished();
 }
 
-- (BOOL)startTestSceneInLayer:(CAMetalLayer*)layer error:(NSError**)error {
+- (BOOL)startTestSceneAndReturnError:(NSError**)error {
     return guarded(error, [&] {
         if (!_device) {
             throw gpu::GpuError("no supported Metal device");
         }
         _testScene.reset();
-        _testScene = std::make_unique<TestScenePlayer>(*_device, layer);
+        _testScene = std::make_unique<TestScenePlayer>(*_device, *_viewport);
     });
 }
 

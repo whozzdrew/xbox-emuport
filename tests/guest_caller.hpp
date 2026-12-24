@@ -56,7 +56,7 @@ public:
         memory().write<uint64_t>(rsp, returnAddress_);
         state.gpr[cpu::RSP] = rsp;
         state.rip = function;
-        const cpu::StopInfo stop = process_.run(16);
+        const cpu::StopInfo stop = process_.run(4096);
         if (stop.reason != cpu::StopReason::HookStopped) {
             throw std::runtime_error("guest call stopped: " + stop.detail);
         }

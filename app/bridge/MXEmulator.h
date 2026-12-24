@@ -62,6 +62,12 @@ NS_SWIFT_SENDABLE
 // Nil if this Mac's GPU is unsupported; the reason is in the log.
 @property(nonatomic, readonly, nullable) id<MTLDevice> metalDevice;
 
+// The layer that guest swap chains and the graphics self-test draw to. Set it before running a
+// guest.
+@property(nonatomic, nullable) CAMetalLayer* viewportLayer;
+// Whether the guest has a swap chain in the viewport.
+@property(nonatomic, readonly, getter=isGuestPresenting) BOOL guestPresenting;
+
 // Loads an unencrypted x86-64 PE32+ executable, paused at its entry point.
 - (BOOL)loadExecutableAtURL:(NSURL*)url error:(NSError**)error;
 - (BOOL)resetAndReturnError:(NSError**)error;
@@ -71,9 +77,10 @@ NS_SWIFT_SENDABLE
 
 - (NSArray<MXLogEntry*>*)drainLog;
 
-// Host-side self-tests of the graphics and audio paths. They do not involve the guest.
+// Host-side self-tests of the graphics and audio paths. They do not involve the guest, and the
+// graphics test stops when the guest needs the viewport.
 @property(nonatomic, readonly, getter=isRenderingTestScene) BOOL renderingTestScene;
-- (BOOL)startTestSceneInLayer:(CAMetalLayer*)layer error:(NSError**)error;
+- (BOOL)startTestSceneAndReturnError:(NSError**)error;
 - (void)stopTestScene;
 - (BOOL)playTestToneAndReturnError:(NSError**)error;
 
