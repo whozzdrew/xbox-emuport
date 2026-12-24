@@ -1,0 +1,295 @@
+#import "MXEmulator.h"
+
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+
+#include "app/session/emulator_session.hpp"
+#include "app/session/log_buffer.hpp"
+#include "common/log.hpp"
+#include "gpu_dx12_metal/test_scene.hpp"
+#include "io_audio_input/audio_sink.hpp"
+#include "io_audio_input/xinput_bridge.hpp"
+#include "os_hle/xinput_api.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <memory>
+#include <thread>
+#include <vector>
+
+#if !__has_feature(objc_arc)
+#error "MXEmulator.mm requires ARC (-fobjc-arc)"
+#endif
+
+using namespace macx;
+
+namespace {
+
+NSString* toNSString(const std::string& text) {
+    NSString* utf8 = [[NSString alloc] initWithBytes:text.data()
+                                              length:text.size()
+                                            encoding:NSUTF8StringEncoding];
+    if (utf8 != nil) {
+        return utf8;
+    }
+    // Guest output can be any byte sequence. Latin-1 accepts them all.
+    NSString* latin1 = [[NSString alloc] initWithBytes:text.data()
+                                                length:text.size()
+                                              encoding:NSISOLatin1StringEncoding];
+    return latin1 != nil ? latin1 : @"";
+}
+
+// Runs C++ code at the Objective-C boundary, turning exceptions into NSError.
+template <typename Body>
+BOOL guarded(NSError** error, Body body) {
+    try {
+        body();
+        return YES;
+    } catch (const std::exception& exception) {
+        log(LogChannel::Loader, LogLevel::Error, exception.what());
+        if (error != nullptr) {
+            *error = [NSError errorWithDomain:@"org.macx.emulator"
+                                         code:1
+                                     userInfo:@{
+                                         NSLocalizedDescriptionKey : toNSString(exception.what())
+                                     }];
+        }
+        return NO;
+    }
+}
+
+// Renders the graphics layer's test scene to a layer on its own thread, paced by the display.
+class TestScenePlayer {
+public:
+    TestScenePlayer(gpu::Device& device, CAMetalLayer* layer)
+        : queue_(device.createCommandQueue()),
+          swapChain_(device.createSwapChain(*queue_, (__bridge void*)layer, kFormat, kWidth,
+                                            kHeight, kBuffers)),
+          rtvs_(device.createDescriptorHeap(gpu::DescriptorHeapType::Rtv, kBuffers, false)),
+          scene_(device, kFormat, kWidth, kHeight) {
+        for (uint32_t i = 0; i < kBuffers; ++i) {
+            rtvs_->createRenderTargetView(i, swapChain_->backBuffer(i));
+        }
+        thread_ = std::thread([this] { loop(); });
+    }
+    ~TestScenePlayer() {
+        stop_ = true;
+        thread_.join();
+    }
+    TestScenePlayer(const TestScenePlayer&) = delete;
+    TestScenePlayer& operator=(const TestScenePlayer&) = delete;
+
+private:
+    static constexpr gpu::Format kFormat = gpu::Format::R8G8B8A8_Unorm;
+    static constexpr uint32_t kWidth = 1280;
+    static constexpr uint32_t kHeight = 720;
+    static constexpr uint32_t kBuffers = 3;
+
+    void loop() {
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        try {
+            while (!stop_) {
+                const std::chrono::duration<float> elapsed = Clock::now() - start;
+                const uint32_t index = swapChain_->currentBackBufferIndex();
+                const gpu::ResourcePtr& target = swapChain_->backBuffer(index);
+                list_.reset();
+                list_.resourceBarrier(target, gpu::ResourceState::Common,
+                                      gpu::ResourceState::RenderTarget);
+                scene_.record(list_, *rtvs_, index, elapsed.count());
+                list_.resourceBarrier(target, gpu::ResourceState::RenderTarget,
+                                      gpu::ResourceState::Common);
+                list_.close();
+                queue_->execute(list_);
+                swapChain_->present();
+            }
+        } catch (const std::exception& error) {
+            log(LogChannel::Gpu, LogLevel::Error, error.what());
+        }
+    }
+
+    std::unique_ptr<gpu::CommandQueue> queue_;
+    std::unique_ptr<gpu::SwapChain> swapChain_;
+    gpu::DescriptorHeapPtr rtvs_;
+    gpu::TestScene scene_;
+    gpu::CommandList list_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+} // namespace
+
+@implementation MXLogEntry
+- (instancetype)initWithEntry:(const app::LogEntry&)entry {
+    if ((self = [super init])) {
+        _sequence = entry.sequence;
+        _channel = static_cast<MXLogChannel>(entry.channel);
+        _level = static_cast<MXLogLevel>(entry.level);
+        _text = toNSString(entry.text);
+    }
+    return self;
+}
+@end
+
+static_assert(static_cast<int>(LogChannel::Guest) == MXLogChannelGuest);
+static_assert(static_cast<int>(LogLevel::Error) == MXLogLevelError);
+static_assert(static_cast<int>(app::EmulatorSession::State::Finished) == MXRunStateFinished);
+
+@implementation MXSnapshot {
+    cpu::CpuState _cpu;
+}
+- (instancetype)initWithSnapshot:(const app::EmulatorSession::Snapshot&)snapshot {
+    if ((self = [super init])) {
+        _cpu = snapshot.cpu;
+        _state = static_cast<MXRunState>(snapshot.state);
+        _instructionCount = snapshot.instructions;
+        _status = toNSString(snapshot.status);
+        _nextInstruction = toNSString(snapshot.nextInstruction);
+    }
+    return self;
+}
+- (uint64_t)rip {
+    return _cpu.rip;
+}
+- (uint64_t)rflags {
+    return _cpu.rflags;
+}
+- (uint64_t)generalRegisterAtIndex:(NSInteger)index {
+    return _cpu.gpr.at(static_cast<size_t>(index));
+}
+@end
+
+@implementation MXEmulator {
+    std::shared_ptr<app::LogBuffer> _log;
+    std::shared_ptr<input::XInputBridge> _controllers;
+    std::unique_ptr<gpu::Device> _device;
+    std::unique_ptr<audio::AudioSink> _audio;
+    std::unique_ptr<TestScenePlayer> _testScene;
+    std::unique_ptr<app::EmulatorSession> _session;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _log = std::make_shared<app::LogBuffer>(20000);
+        setLogSink([buffer = _log](LogChannel channel, LogLevel level, std::string_view text) {
+            buffer->append(channel, level, text);
+        });
+        _controllers = std::make_shared<input::XInputBridge>();
+        _session = std::make_unique<app::EmulatorSession>(
+            [controllers = _controllers](os::GuestProcess& process) {
+                os::registerXInput(process.hle(),
+                                   [controllers](uint32_t user, input::XINPUT_STATE& state) {
+                                       return controllers->getState(user, state);
+                                   });
+            });
+        guarded(nullptr, [&] {
+            _device = gpu::createMetalDevice();
+            log(LogChannel::Gpu, LogLevel::Info, "Metal device: " + _device->name());
+        });
+    }
+    return self;
+}
+
+- (void)dealloc {
+    // Stop every thread that can log before removing the sink.
+    _testScene.reset();
+    _session.reset();
+    _audio.reset();
+    _controllers.reset();
+    setLogSink({});
+}
+
+- (MXSnapshot*)snapshot {
+    return [[MXSnapshot alloc] initWithSnapshot:_session->snapshot()];
+}
+
+- (void)setTracesCpu:(BOOL)enabled {
+    _tracesCpu = enabled;
+    _session->setTracing(enabled);
+}
+
+- (void)setLogsGpuCommands:(BOOL)enabled {
+    _logsGpuCommands = enabled;
+    if (_device) {
+        _device->setCommandLogging(enabled);
+    }
+}
+
+- (id<MTLDevice>)metalDevice {
+    return _device ? (__bridge id<MTLDevice>)_device->nativeDevice() : nil;
+}
+
+- (BOOL)loadExecutableAtURL:(NSURL*)url error:(NSError**)error {
+    return guarded(error, [&] { _session->load(std::string(url.fileSystemRepresentation)); });
+}
+
+- (BOOL)resetAndReturnError:(NSError**)error {
+    return guarded(error, [&] { _session->reset(); });
+}
+
+- (void)run {
+    _session->run();
+}
+
+- (void)pause {
+    _session->pause();
+}
+
+- (void)step {
+    _session->step();
+}
+
+- (NSArray<MXLogEntry*>*)drainLog {
+    const std::vector<app::LogEntry> entries = _log->drain();
+    NSMutableArray<MXLogEntry*>* out = [NSMutableArray arrayWithCapacity:entries.size()];
+    for (const app::LogEntry& entry : entries) {
+        [out addObject:[[MXLogEntry alloc] initWithEntry:entry]];
+    }
+    return out;
+}
+
+- (BOOL)isRenderingTestScene {
+    return _testScene != nullptr;
+}
+
+- (BOOL)startTestSceneInLayer:(CAMetalLayer*)layer error:(NSError**)error {
+    return guarded(error, [&] {
+        if (!_device) {
+            throw gpu::GpuError("no supported Metal device");
+        }
+        _testScene.reset();
+        _testScene = std::make_unique<TestScenePlayer>(*_device, layer);
+    });
+}
+
+- (void)stopTestScene {
+    _testScene.reset();
+}
+
+- (BOOL)playTestToneAndReturnError:(NSError**)error {
+    return guarded(error, [&] {
+        constexpr size_t kRate = 48000;
+        constexpr size_t kFrames = kRate / 2;
+        if (!_audio) {
+            auto sink = std::make_unique<audio::AudioSink>(
+                audio::AudioSink::Options{.bufferFrames = kFrames});
+            sink->start();
+            _audio = std::move(sink);
+        }
+        // Half a second of 440 Hz, faded in and out to avoid clicks.
+        std::vector<float> samples(kFrames * 2);
+        for (size_t i = 0; i < kFrames; ++i) {
+            const double seconds = static_cast<double>(i) / kRate;
+            const double toEdge = static_cast<double>(std::min(i, kFrames - i)) / kRate;
+            const double envelope = 0.2 * std::min(toEdge / 0.01, 1.0);
+            const double value = envelope * std::sin(2 * M_PI * 440 * seconds);
+            samples[i * 2] = samples[i * 2 + 1] = static_cast<float>(value);
+        }
+        _audio->write(samples.data(), kFrames);
+        log(LogChannel::Audio, LogLevel::Info, "queued a 440 Hz test tone");
+    });
+}
+
+@end

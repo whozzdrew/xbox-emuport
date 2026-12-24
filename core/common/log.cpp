@@ -45,6 +45,8 @@ const char* toString(LogChannel channel) {
     case LogChannel::Hle: return "hle";
     case LogChannel::Gpu: return "gpu";
     case LogChannel::Input: return "input";
+    case LogChannel::Audio: return "audio";
+    case LogChannel::Guest: return "guest";
     }
     return "?";
 }

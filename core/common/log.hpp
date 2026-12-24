@@ -7,7 +7,7 @@
 
 namespace macx {
 
-enum class LogChannel { Loader, Cpu, Hle, Gpu, Input };
+enum class LogChannel { Loader, Cpu, Hle, Gpu, Input, Audio, Guest }; // Guest: console output.
 enum class LogLevel { Debug, Info, Warning, Error };
 
 using LogSink = std::function<void(LogChannel, LogLevel, std::string_view)>;

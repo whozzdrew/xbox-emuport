@@ -1,0 +1,4 @@
+module MacXBridge {
+    header "MXEmulator.h"
+    export *
+}
