@@ -126,7 +126,7 @@ struct XInputBridge::Impl : std::enable_shared_from_this<XInputBridge::Impl> {
     }
 
     void attach(GCController* controller) {
-        NSString* name = controller.vendorName ?: @"controller";
+        NSString* name = controller.vendorName != nil ? controller.vendorName : @"controller";
         if (controller.extendedGamepad == nil) {
             log(LogChannel::Input, LogLevel::Warning,
                 strf("%s ignored: it has no extended gamepad profile", name.UTF8String));
