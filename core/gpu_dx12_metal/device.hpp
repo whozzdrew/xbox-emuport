@@ -29,7 +29,11 @@ public:
     virtual uint64_t gpuAddress() const = 0;
     // The CPU address of an upload or readback buffer, valid for the resource's lifetime. This is
     // the memory the GPU uses, not a staging copy. Throws GpuError for default-heap resources.
+    // At least mappedSize() bytes are accessible.
     virtual void* map() = 0;
+    // The width rounded up to whole 4 KiB pages, so that guest page tables can expose the buffer
+    // without exposing anything next to it.
+    uint64_t mappedSize() const { return (desc_.width + 4095) & ~uint64_t{4095}; }
 
     // The state after the last executed barrier. Maintained by CommandQueue::execute.
     ResourceState state() const { return state_; }
@@ -101,6 +105,7 @@ public:
     void createConstantBufferView(uint32_t index, ResourcePtr resource, uint64_t offset,
                                   uint64_t size);
     void createSampler(uint32_t index, const SamplerDesc& desc);
+    void copyDescriptor(uint32_t index, const DescriptorHeap& source, uint32_t sourceIndex);
 
 protected:
     // Called after descriptor `index` changes, to update what shaders see.
@@ -145,6 +150,7 @@ public:
     virtual uint64_t completedValue() const = 0;
     // Returns false on timeout.
     virtual bool wait(uint64_t value, uint64_t timeoutMs) = 0;
+    virtual void signal(uint64_t value) = 0; // From the CPU.
 };
 
 class CommandQueue {
@@ -157,6 +163,8 @@ public:
         execute(lists);
     }
     virtual void signal(Fence& fence, uint64_t value) = 0;
+    // Holds back work submitted later until the fence reaches `value`.
+    virtual void wait(Fence& fence, uint64_t value) = 0;
 };
 
 class SwapChain {
@@ -189,6 +197,9 @@ public:
                                                        Format format, uint32_t width,
                                                        uint32_t height, uint32_t bufferCount) = 0;
 
+    // Whether shader-visible descriptor heaps can be created.
+    virtual bool supportsDescriptorTables() const = 0;
+
     // The host device object (id<MTLDevice>), for configuring views.
     virtual void* nativeDevice() const = 0;
     // Logs every executed pass to the GPU log channel.
@@ -199,8 +210,8 @@ public:
 void validateResourceDesc(HeapType heap, const ResourceDesc& desc);
 void validatePipelineDesc(const GraphicsPipelineDesc& desc);
 
-// The default Metal device. Throws GpuError if there is none, or if it lacks Metal 3 or tier 2
-// argument buffers.
+// The default Metal device. Throws GpuError if there is none. Every Apple Silicon Mac supports
+// everything here; the GPU of a macOS virtual machine lacks descriptor tables.
 std::unique_ptr<Device> createMetalDevice();
 
 } // namespace macx::gpu

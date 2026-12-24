@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <new>
+#include <stdexcept>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <utility>
@@ -14,6 +15,12 @@ namespace {
 
 constexpr uint64_t alignUp(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
+}
+
+void release(uint8_t* host, size_t ownedSize) {
+    if (ownedSize != 0) {
+        ::munmap(host, ownedSize);
+    }
 }
 
 } // namespace
@@ -34,7 +41,7 @@ GuestFault::GuestFault(GuestAddr address, Access access, bool mapped)
 
 GuestMemory::~GuestMemory() {
     for (auto& [base, region] : regions_) {
-        ::munmap(region.host, region.hostSize);
+        release(region.host, region.hostSize);
     }
 }
 
@@ -81,6 +88,29 @@ bool GuestMemory::map(GuestAddr base, uint64_t size, Prot prot, std::string name
 }
 
 GuestAddr GuestMemory::allocate(uint64_t size, Prot prot, std::string name, GuestAddr searchBase) {
+    const GuestAddr base = findFree(size, searchBase);
+    if (!map(base, size, prot, std::move(name))) {
+        throw std::bad_alloc();
+    }
+    return base;
+}
+
+GuestAddr GuestMemory::allocateAlias(void* host, uint64_t size, Prot prot, std::string name) {
+    if (size % kPageSize != 0) {
+        throw std::invalid_argument("aliased memory must be whole guest pages");
+    }
+    const GuestAddr base = findFree(size, kDefaultSearchBase);
+    Region region;
+    region.size = size;
+    region.host = static_cast<uint8_t*>(host);
+    region.pages.assign(static_cast<size_t>(size / kPageSize), prot);
+    region.name = std::move(name);
+    regions_.emplace(base, std::move(region));
+    mappingsChanged();
+    return base;
+}
+
+GuestAddr GuestMemory::findFree(uint64_t size, GuestAddr searchBase) const {
     if (size == 0 || size > kMaxRegionSize) {
         throw std::bad_alloc();
     }
@@ -88,10 +118,7 @@ GuestAddr GuestMemory::allocate(uint64_t size, Prot prot, std::string name, Gues
     const uint64_t rounded = alignUp(size, kPageSize);
     while (candidate <= kHighestAddress) {
         if (isFree(candidate, rounded)) {
-            if (map(candidate, rounded, prot, std::move(name))) {
-                return candidate;
-            }
-            break;
+            return candidate;
         }
         // Skip past the first region that ends above the candidate.
         auto blocker = regions_.upper_bound(candidate);
@@ -114,7 +141,7 @@ bool GuestMemory::unmap(GuestAddr base) {
     if (it == regions_.end()) {
         return false;
     }
-    ::munmap(it->second.host, it->second.hostSize);
+    release(it->second.host, it->second.hostSize);
     regions_.erase(it);
     mappingsChanged();
     return true;

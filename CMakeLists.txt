@@ -71,23 +71,38 @@ macx_add_library(macx_cpu_x86
   core/cpu_x86/disassembler.cpp)
 target_link_libraries(macx_cpu_x86 PUBLIC macx_common)
 
+find_package(Threads REQUIRED)
+
+# Ring buffer and mixer. The output device is in macx_io_audio_input.
+macx_add_library(macx_audio
+  core/io_audio_input/audio_mixer.cpp)
+target_link_libraries(macx_audio PUBLIC Threads::Threads)
+
 macx_add_library(macx_os_hle
+  core/os_hle/com.cpp
   core/os_hle/guest_heap.cpp
   core/os_hle/guest_process.cpp
   core/os_hle/hle_dispatch.cpp
   core/os_hle/pe_loader.cpp
   core/os_hle/win32_api.cpp
+  core/os_hle/xaudio2_api.cpp
   core/os_hle/xinput_api.cpp)
-target_link_libraries(macx_os_hle PUBLIC macx_cpu_x86 macx_common)
+target_link_libraries(macx_os_hle PUBLIC macx_cpu_x86 macx_common macx_audio)
 
 # Direct3D 12 front end: validation and pass planning, independent of Metal.
 macx_add_library(macx_gpu_frontend
   core/gpu_dx12_metal/command_list.cpp
   core/gpu_dx12_metal/device.cpp
+  core/gpu_dx12_metal/shader_container.cpp
+  core/gpu_dx12_metal/shader_translator.cpp
   core/gpu_dx12_metal/test_scene.cpp)
 target_link_libraries(macx_gpu_frontend PUBLIC macx_common)
 
-find_package(Threads REQUIRED)
+# The guest-facing COM interfaces on top of it.
+macx_add_library(macx_d3d12_com
+  core/gpu_dx12_metal/d3d12_com.cpp)
+target_link_libraries(macx_d3d12_com PUBLIC macx_gpu_frontend macx_os_hle)
+
 macx_add_library(macx_session
   app/session/emulator_session.cpp)
 target_include_directories(macx_session PUBLIC ${PROJECT_SOURCE_DIR})
@@ -110,7 +125,7 @@ if(APPLE)
     core/io_audio_input/xinput_bridge.mm)
   target_compile_options(macx_io_audio_input PRIVATE -fobjc-arc)
   target_link_libraries(macx_io_audio_input
-    PUBLIC macx_common
+    PUBLIC macx_common macx_audio
     PRIVATE ${AVFAUDIO_FRAMEWORK} ${FOUNDATION_FRAMEWORK} ${GAMECONTROLLER_FRAMEWORK})
 
   macx_add_library(macx_gpu_dx12_metal
@@ -120,12 +135,23 @@ if(APPLE)
     PUBLIC macx_gpu_frontend
     PRIVATE ${FOUNDATION_FRAMEWORK} ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK})
 
+  macx_add_library(macx_host_devices
+    app/session/host_devices.cpp)
+  target_include_directories(macx_host_devices PUBLIC ${PROJECT_SOURCE_DIR})
+  target_link_libraries(macx_host_devices
+    PUBLIC macx_os_hle macx_gpu_frontend
+    PRIVATE macx_d3d12_com macx_gpu_dx12_metal macx_io_audio_input)
+
+  # On macOS the headless runner gives guests the GPU and the audio output.
+  target_compile_definitions(macx-run PRIVATE MACX_HOST_DEVICES)
+  target_link_libraries(macx-run PRIVATE macx_host_devices)
+
   macx_add_library(macx_app_bridge
     app/bridge/MXEmulator.mm)
   target_include_directories(macx_app_bridge PUBLIC ${PROJECT_SOURCE_DIR}/app/bridge)
   target_compile_options(macx_app_bridge PRIVATE -fobjc-arc)
   target_link_libraries(macx_app_bridge
-    PRIVATE macx_session macx_gpu_dx12_metal macx_io_audio_input)
+    PRIVATE macx_session macx_host_devices macx_gpu_dx12_metal macx_io_audio_input)
 endif()
 
 # --- MacX.app -----------------------------------------------------------------------------------
@@ -170,15 +196,37 @@ if(BUILD_TESTING)
   macx_add_test(test_gamepad_mapping tests/test_gamepad_mapping.cpp macx_common)
   macx_add_test(test_command_list tests/test_command_list.cpp macx_gpu_frontend)
   macx_add_test(test_audio_ring_buffer tests/test_audio_ring_buffer.cpp macx_common Threads::Threads)
+  macx_add_test(test_audio_mixer tests/test_audio_mixer.cpp macx_audio)
+  macx_add_test(test_com tests/test_com.cpp macx_os_hle)
+  macx_add_test(test_xaudio2 tests/test_xaudio2.cpp macx_os_hle)
+  macx_add_test(test_shader_container tests/test_shader_container.cpp macx_gpu_frontend)
+  macx_add_test(test_d3d12_com tests/test_d3d12_com.cpp macx_d3d12_com)
   macx_add_test(test_session tests/test_session.cpp macx_session)
+
+  add_executable(test_samples tests/test_samples.cpp)
+  target_include_directories(test_samples PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_samples PRIVATE macx_d3d12_com)
+  find_program(MACX_MINGW_CXX x86_64-w64-mingw32-g++)
+  if(MACX_MINGW_CXX)
+    set(samples ${CMAKE_BINARY_DIR}/d3d12_clear.exe ${CMAKE_BINARY_DIR}/xaudio2_tone.exe)
+    file(GLOB sample_sources CONFIGURE_DEPENDS samples/gdk/*)
+    add_custom_command(OUTPUT ${samples}
+      COMMAND ${PROJECT_SOURCE_DIR}/samples/gdk/build.sh ${CMAKE_BINARY_DIR}
+      DEPENDS ${sample_sources})
+    add_custom_target(macx_samples ALL DEPENDS ${samples})
+    add_test(NAME test_samples COMMAND test_samples ${samples})
+  else()
+    message(STATUS "No mingw-w64 compiler: test_samples will not run")
+  endif()
+
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND NOT APPLE)
     # Checks the interpreter against the host CPU, so it needs an x86-64 machine.
     macx_add_test(test_cpu_native tests/test_cpu_native.cpp macx_cpu_x86)
   endif()
   if(APPLE)
     macx_add_test(test_xinput_bridge tests/test_xinput_bridge.cpp macx_io_audio_input)
-    macx_add_test(test_audio_sink tests/test_audio_sink.cpp macx_io_audio_input)
-    macx_add_test(test_metal_device tests/test_metal_device.mm macx_gpu_dx12_metal
+    macx_add_test(test_audio_sink tests/test_audio_sink.cpp macx_io_audio_input macx_os_hle)
+    macx_add_test(test_metal_device tests/test_metal_device.mm macx_gpu_dx12_metal macx_d3d12_com
       ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK})
     target_compile_options(test_metal_device PRIVATE -fobjc-arc)
     set_tests_properties(test_metal_device PROPERTIES

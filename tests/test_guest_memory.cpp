@@ -64,5 +64,17 @@ int main() {
     memory.writeBytes(first, "hello", 6);
     CHECK(memory.readCString(first) == "hello");
     CHECK_THROWS(memory.readCString(first, 3), GuestFault);
+
+    // An alias shares host memory both ways, and unmapping it leaves that memory alone.
+    alignas(8) static uint8_t shared[2 * GuestMemory::kPageSize];
+    const GuestAddr alias = memory.allocateAlias(shared, sizeof(shared), kRw, "alias");
+    memory.write<uint32_t>(alias + GuestMemory::kPageSize - 2, 0x44332211); // Crosses a page.
+    CHECK(shared[GuestMemory::kPageSize - 2] == 0x11 && shared[GuestMemory::kPageSize + 1] == 0x44);
+    shared[5] = 99;
+    CHECK(memory.read<uint8_t>(alias + 5) == 99);
+    CHECK_THROWS(memory.read<uint8_t>(alias + sizeof(shared)), GuestFault);
+    CHECK(memory.unmap(alias));
+    CHECK_THROWS(memory.read<uint8_t>(alias), GuestFault);
+    CHECK(shared[5] == 99);
     return test::testResult();
 }

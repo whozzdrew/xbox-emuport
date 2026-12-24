@@ -181,6 +181,12 @@ void DescriptorHeap::createSampler(uint32_t index, const SamplerDesc& desc) {
     set(index, DescriptorHeapType::Sampler, std::move(out));
 }
 
+void DescriptorHeap::copyDescriptor(uint32_t index, const DescriptorHeap& source,
+                                    uint32_t sourceIndex) {
+    Descriptor copy = source.at(sourceIndex);
+    set(index, source.type(), std::move(copy));
+}
+
 RootSignature::RootSignature(RootSignatureDesc parameters) : parameters_(std::move(parameters)) {
     if (parameters_.size() > kMaxRootParameters) {
         throw UnimplementedGpuFeature("root signatures with more than 16 parameters");

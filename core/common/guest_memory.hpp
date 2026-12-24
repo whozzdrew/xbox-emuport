@@ -82,6 +82,10 @@ public:
     GuestAddr allocate(uint64_t size, Prot prot, std::string name,
                        GuestAddr searchBase = kDefaultSearchBase);
 
+    // Like allocate(), but the guest sees `host` itself, for example a GPU buffer. `size` must be a
+    // multiple of kPageSize, all of it valid until the region is unmapped, which does not free it.
+    GuestAddr allocateAlias(void* host, uint64_t size, Prot prot, std::string name);
+
     // Releases the region that starts at `base`. Returns false if none does.
     bool unmap(GuestAddr base);
 
@@ -134,7 +138,7 @@ private:
     struct Region {
         uint64_t size = 0;
         uint8_t* host = nullptr;
-        size_t hostSize = 0;
+        size_t hostSize = 0; // 0 if the memory belongs to someone else.
         std::vector<Prot> pages;
         std::string name;
     };
@@ -166,6 +170,7 @@ private:
     const TlbEntry& lookupSlow(GuestAddr address, Access access) const;
     std::map<GuestAddr, Region>::const_iterator findRegion(GuestAddr address) const;
     bool isFree(GuestAddr base, uint64_t size) const;
+    GuestAddr findFree(uint64_t size, GuestAddr searchBase) const;
     void mappingsChanged();
 
     std::map<GuestAddr, Region> regions_;

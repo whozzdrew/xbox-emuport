@@ -183,13 +183,27 @@ void CommandList::omSetRenderTargets(const DescriptorHeap* rtvHeap, uint32_t fir
     if (rtvCount > kMaxRenderTargets || (rtvCount > 0 && rtvHeap == nullptr)) {
         throw GpuError("bad render target count or heap");
     }
-    std::vector<ColorAttachment> targets;
+    std::array<DescriptorRef, kMaxRenderTargets> rtvs;
     for (uint32_t i = 0; i < rtvCount; ++i) {
-        targets.push_back(colorAttachment(*rtvHeap, firstRtv + i));
+        rtvs[i] = {rtvHeap, firstRtv + i};
+    }
+    const DescriptorRef depth{dsvHeap, dsv};
+    omSetRenderTargets(std::span(rtvs).first(rtvCount), dsvHeap != nullptr ? &depth : nullptr);
+}
+
+void CommandList::omSetRenderTargets(std::span<const DescriptorRef> rtvs,
+                                     const DescriptorRef* dsv) {
+    requireRecording();
+    if (rtvs.size() > kMaxRenderTargets) {
+        throw GpuError("more than 8 render targets");
+    }
+    std::vector<ColorAttachment> targets;
+    for (const DescriptorRef& rtv : rtvs) {
+        targets.push_back(colorAttachment(*rtv.heap, rtv.index));
     }
     std::optional<DepthAttachment> depth;
-    if (dsvHeap != nullptr) {
-        depth = depthAttachment(*dsvHeap, dsv);
+    if (dsv != nullptr) {
+        depth = depthAttachment(*dsv->heap, dsv->index);
     }
     const bool unchanged =
         targets.size() == renderTargets_.size() &&

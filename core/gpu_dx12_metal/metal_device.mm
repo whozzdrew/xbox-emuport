@@ -190,13 +190,18 @@ public:
             const MTLResourceOptions cacheMode = heap == HeapType::Upload
                                                      ? MTLResourceCPUCacheModeWriteCombined
                                                      : MTLResourceCPUCacheModeDefaultCache;
-            buffer_ = [device newBufferWithLength:static_cast<NSUInteger>(desc.width)
+            buffer_ = [device newBufferWithLength:static_cast<NSUInteger>(mappedSize())
                                           options:MTLResourceStorageModeShared | cacheMode];
         }
         if (texture_ == nil && buffer_ == nil) {
             throw GpuError("out of GPU memory");
         }
         if (buffer_ != nil) {
+            // Only shaders reading descriptor tables see raw addresses. Devices without tables may
+            // not provide any, so there buffers get made-up ones, which every other use looks up.
+            gpuAddress_ = device.argumentBuffersSupport == MTLArgumentBuffersTier2
+                              ? buffer_.gpuAddress
+                              : inventAddress(mappedSize());
             addresses_->add(*this);
         }
     }
@@ -206,7 +211,7 @@ public:
         }
     }
 
-    uint64_t gpuAddress() const override { return buffer_ != nil ? buffer_.gpuAddress : 0; }
+    uint64_t gpuAddress() const override { return gpuAddress_; }
     void* map() override {
         if (heap() == HeapType::Default) {
             throw GpuError("Map called on a default-heap resource");
@@ -226,7 +231,14 @@ public:
     }
 
 private:
+    static uint64_t inventAddress(uint64_t size) {
+        constexpr uint64_t kAlignment = 65536; // What Direct3D guarantees for buffers.
+        static std::atomic<uint64_t> next{uint64_t{1} << 32};
+        return next.fetch_add((size + kAlignment - 1) & ~(kAlignment - 1));
+    }
+
     std::shared_ptr<GpuAddressMap> addresses_;
+    uint64_t gpuAddress_ = 0;
     id<MTLBuffer> buffer_ = nil;
     id<MTLTexture> texture_ = nil;
 };
@@ -242,6 +254,9 @@ public:
                         bool shaderVisible)
         : DescriptorHeap(type, count, shaderVisible), device_(device), views_(count) {
         if (shaderVisible) {
+            if (device.argumentBuffersSupport != MTLArgumentBuffersTier2) {
+                throw UnimplementedGpuFeature("descriptor tables without tier 2 argument buffers");
+            }
             table_ = [device newBufferWithLength:count * sizeof(DescriptorEntry)
                                          options:MTLResourceStorageModeShared];
             if (table_ == nil) {
@@ -431,6 +446,7 @@ public:
     bool wait(uint64_t value, uint64_t timeoutMs) override {
         return [event_ waitUntilSignaledValue:value timeoutMS:timeoutMs];
     }
+    void signal(uint64_t value) override { event_.signaledValue = value; }
     id<MTLSharedEvent> event() const { return event_; }
 
 private:
@@ -489,6 +505,14 @@ public:
         @autoreleasepool {
             const id<MTLCommandBuffer> commands = [queue_ commandBuffer];
             [commands encodeSignalEvent:static_cast<MetalFence&>(fence).event() value:value];
+            [commands commit];
+        }
+    }
+
+    void wait(Fence& fence, uint64_t value) override {
+        @autoreleasepool {
+            const id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+            [commands encodeWaitForEvent:static_cast<MetalFence&>(fence).event() value:value];
             [commands commit];
         }
     }
@@ -805,13 +829,12 @@ public:
         if (device_ == nil) {
             throw GpuError("no Metal device is available");
         }
-        if (![device_ supportsFamily:MTLGPUFamilyMetal3] ||
-            device_.argumentBuffersSupport != MTLArgumentBuffersTier2) {
-            throw GpuError(name() + " lacks Metal 3 or tier 2 argument buffers");
-        }
     }
 
     std::string name() const override { return device_.name.UTF8String; }
+    bool supportsDescriptorTables() const override {
+        return device_.argumentBuffersSupport == MTLArgumentBuffersTier2;
+    }
     void* nativeDevice() const override { return (__bridge void*)device_; }
     void setCommandLogging(bool enabled) override { logging_->store(enabled); }
 

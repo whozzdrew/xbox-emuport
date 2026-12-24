@@ -11,13 +11,13 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <vector>
 
 namespace macx::os {
 
@@ -46,6 +46,7 @@ public:
 
     uint64_t arg(size_t index) const;
     uint32_t arg32(size_t index) const { return static_cast<uint32_t>(arg(index)); }
+    float argFloat(size_t index) const; // The first four are passed in XMM0 to XMM3.
     void setReturn(uint64_t value) { cpu_.gpr[cpu::RAX] = value; }
 
     cpu::CpuState& cpu() { return cpu_; }
@@ -73,7 +74,9 @@ public:
 
     // Returns the guest address for an import. Unimplemented functions resolve too, and throw
     // UnimplementedSyscallException if the guest calls them.
+    // Logs a warning for unimplemented imports.
     GuestAddr resolve(const ImportRef& import);
+    // The same for a function that is not an image import, such as a COM method. Does not warn.
     GuestAddr resolve(std::string_view module, std::string_view name);
 
     // Installs the host-call range and the syscall handler on a backend.
@@ -99,7 +102,7 @@ private:
     GuestMemory& memory_;
     std::unordered_map<std::string, HleFunction> functions_;
     std::unordered_map<std::string, GuestAddr> addresses_;
-    std::vector<Slot> slots_;
+    std::deque<Slot> slots_; // Not a vector: functions may add slots while one of them runs.
 };
 
 } // namespace macx::os

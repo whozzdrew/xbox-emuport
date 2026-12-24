@@ -1,5 +1,8 @@
 // Headless runner: loads a homebrew PE32+ executable and runs it on the interpreter.
 // Guest console output goes to stdout; emulator logs, traces and crash reports go to stderr.
+#ifdef MACX_HOST_DEVICES
+#include "app/session/host_devices.hpp"
+#endif
 #include "common/log.hpp"
 #include "cpu_x86/cpu_backend.hpp"
 #include "cpu_x86/decoder.hpp"
@@ -88,6 +91,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s\n", cpu::formatTraceLine(inst).c_str());
         });
     }
+
+#ifdef MACX_HOST_DEVICES
+    app::addHostDevices(process, app::openMetalDevice());
+#endif
 
     try {
         process.load(os::PeFile::open(path));

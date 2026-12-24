@@ -50,7 +50,7 @@ struct ContentView: View {
         if !model.isRenderingTestScene {
             Text(model.state == .empty
                 ? "Load a homebrew PE32+ executable to begin"
-                : "No graphics output: guest Direct3D 12 is not implemented yet")
+                : "No graphics output: guest swap chains (DXGI) are not implemented yet")
                 .foregroundStyle(.secondary)
         }
     }

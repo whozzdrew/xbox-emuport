@@ -1,7 +1,9 @@
-// Renders the test scene on the real GPU and checks pixels read back through a readback buffer.
+// The graphics layer and the guest Direct3D 12 interfaces on the real GPU, checked by reading back
+// pixels. Parts that the GPU cannot do, as on virtual machines, are reported and left out.
 #include "common/log.hpp"
 #include "gpu_dx12_metal/test_scene.hpp"
 #include "tests/check.hpp"
+#include "tests/d3d12_guest_suite.hpp"
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -9,6 +11,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <optional>
 
 using namespace macx;
 using namespace macx::gpu;
@@ -112,6 +116,42 @@ void testBuffers(Device& device) {
     CHECK(static_cast<const uint32_t*>(h.readback->map())[0] == 0xCAFEF00D);
 }
 
+// Clears, mip levels and copies in both directions: everything but draws.
+void testClears(Device& device) {
+    Harness h(device);
+    const ResourcePtr target = device.createResource(
+        HeapType::Default,
+        ResourceDesc::texture2D(Format::R8G8B8A8_Unorm, kSize, kSize,
+                                resource_flag::kAllowRenderTarget),
+        ResourceState::RenderTarget);
+    const auto rtvs = device.createDescriptorHeap(DescriptorHeapType::Rtv, 2, false);
+    rtvs->createRenderTargetView(0, target);
+    rtvs->createRenderTargetView(1, target, Format::R8G8B8A8_Unorm_Srgb);
+    CommandList list;
+    for (const uint32_t rtv : {0u, 1u}) {
+        list.clearRenderTargetView(*rtvs, rtv, {0.5f, 0, 1, 1});
+        list.resourceBarrier(target, ResourceState::RenderTarget, ResourceState::CopySource);
+        list.copyTextureToBuffer(h.readback, {0, kRowPitch}, target, 0);
+        list.resourceBarrier(target, ResourceState::CopySource, ResourceState::RenderTarget);
+        h.run(list);
+        CHECK(h.pixelIs(5, 5, rtv == 0 ? 128 : 188, 0, 255)); // An sRGB view encodes the color.
+        list.reset();
+    }
+
+    const ResourcePtr upload = device.createResource(
+        HeapType::Upload, ResourceDesc::buffer(kRowPitch * kSize), ResourceState::GenericRead);
+    auto* texels = static_cast<uint8_t*>(upload->map());
+    for (uint32_t i = 0; i < kRowPitch * kSize; ++i) {
+        texels[i] = i % 4 == 3 ? 255 : static_cast<uint8_t>(i / 4 + i / kRowPitch);
+    }
+    list.resourceBarrier(target, ResourceState::RenderTarget, ResourceState::CopyDest);
+    list.copyBufferToTexture(target, 0, upload, {0, kRowPitch});
+    list.resourceBarrier(target, ResourceState::CopyDest, ResourceState::CopySource);
+    list.copyTextureToBuffer(h.readback, {0, kRowPitch}, target, 0);
+    h.run(list);
+    CHECK(std::memcmp(h.readback->map(), texels, kRowPitch * kSize) == 0);
+}
+
 void testErrors(Device& device) {
     const auto rootSignature = std::make_shared<RootSignature>(RootSignatureDesc{});
     GraphicsPipelineDesc desc;
@@ -130,7 +170,10 @@ void testSwapChain(Device& device) {
     const auto swapChain = device.createSwapChain(*queue, (__bridge void*)layer,
                                                   Format::R8G8B8A8_Unorm, kSize, kSize, 3);
     const auto rtvs = device.createDescriptorHeap(DescriptorHeapType::Rtv, 3, false);
-    TestScene scene(device, Format::R8G8B8A8_Unorm, kSize, kSize);
+    std::optional<TestScene> scene;
+    if (device.supportsDescriptorTables()) {
+        scene.emplace(device, Format::R8G8B8A8_Unorm, kSize, kSize);
+    }
     CommandList list;
     int shown = 0;
     for (uint32_t frame = 0; frame < 6; ++frame) {
@@ -140,7 +183,11 @@ void testSwapChain(Device& device) {
         rtvs->createRenderTargetView(index, target);
         list.reset();
         list.resourceBarrier(target, ResourceState::Common, ResourceState::RenderTarget);
-        scene.record(list, *rtvs, index, 0.1f * static_cast<float>(frame));
+        if (scene) {
+            scene->record(list, *rtvs, index, 0.1f * static_cast<float>(frame));
+        } else {
+            list.clearRenderTargetView(*rtvs, index, TestScene::kClearColor);
+        }
         list.resourceBarrier(target, ResourceState::RenderTarget, ResourceState::Common);
         list.close();
         queue->execute(list);
@@ -164,19 +211,35 @@ int main() {
                              static_cast<int>(text.size()), text.data());
             }
         });
-        std::unique_ptr<Device> device;
+        std::shared_ptr<Device> device;
         try {
             device = createMetalDevice();
         } catch (const GpuError& error) {
             std::printf("skipped: %s\n", error.what());
             return kSkipped;
         }
-        std::printf("Metal device: %s\n", device->name().c_str());
-        testScene(*device);
+        const auto metal = (__bridge id<MTLDevice>)device->nativeDevice();
+        const bool tables = device->supportsDescriptorTables();
+        std::printf("Metal device: %s (Metal 3: %s, Apple 7: %s, descriptor tables: %s)\n",
+                    device->name().c_str(),
+                    [metal supportsFamily:MTLGPUFamilyMetal3] ? "yes" : "no",
+                    [metal supportsFamily:MTLGPUFamilyApple7] ? "yes" : "no",
+                    tables ? "yes" : "no");
+        testClears(*device);
         testBuffers(*device);
         testErrors(*device);
         testSwapChain(*device);
+        if (tables) {
+            testScene(*device);
+        } else {
+            std::printf("NOT RUN: testScene needs descriptor tables\n");
+        }
         CHECK(problems == 0); // No barrier mismatches or failed command buffers.
+
+        // The suite provokes errors on purpose, so it is not held to that.
+        test::D3D12GuestSuite suite(device);
+        suite.run();
+        suite.testDraw(true);
     }
     return test::testResult();
 }

@@ -155,6 +155,10 @@ size_t AudioSink::queuedFrames() const {
     return impl_->stream->ring.queued();
 }
 
+size_t AudioSink::freeFrames() const {
+    return impl_->stream->ring.capacity() - impl_->stream->ring.queued();
+}
+
 uint64_t AudioSink::underrunFrames() const {
     return impl_->stream->underrun.load(std::memory_order_relaxed);
 }

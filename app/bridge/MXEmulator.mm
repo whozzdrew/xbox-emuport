@@ -4,6 +4,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include "app/session/emulator_session.hpp"
+#include "app/session/host_devices.hpp"
 #include "app/session/log_buffer.hpp"
 #include "common/log.hpp"
 #include "gpu_dx12_metal/test_scene.hpp"
@@ -164,7 +165,7 @@ static_assert(static_cast<int>(app::EmulatorSession::State::Finished) == MXRunSt
 @implementation MXEmulator {
     std::shared_ptr<app::LogBuffer> _log;
     std::shared_ptr<input::XInputBridge> _controllers;
-    std::unique_ptr<gpu::Device> _device;
+    std::shared_ptr<gpu::Device> _device;
     std::unique_ptr<audio::AudioSink> _audio;
     std::unique_ptr<TestScenePlayer> _testScene;
     std::unique_ptr<app::EmulatorSession> _session;
@@ -177,17 +178,15 @@ static_assert(static_cast<int>(app::EmulatorSession::State::Finished) == MXRunSt
             buffer->append(channel, level, text);
         });
         _controllers = std::make_shared<input::XInputBridge>();
+        _device = app::openMetalDevice();
         _session = std::make_unique<app::EmulatorSession>(
-            [controllers = _controllers](os::GuestProcess& process) {
+            [controllers = _controllers, device = _device](os::GuestProcess& process) {
+                app::addHostDevices(process, device);
                 os::registerXInput(process.hle(),
                                    [controllers](uint32_t user, input::XINPUT_STATE& state) {
                                        return controllers->getState(user, state);
                                    });
             });
-        guarded(nullptr, [&] {
-            _device = gpu::createMetalDevice();
-            log(LogChannel::Gpu, LogLevel::Info, "Metal device: " + _device->name());
-        });
     }
     return self;
 }

@@ -1,0 +1,186 @@
+// A device for tests that needs no GPU. Clears, copies, barriers and fences really happen, on host
+// memory and synchronously. Draws are validated and recorded, but not rasterized.
+#pragma once
+
+#include "gpu_dx12_metal/command_list.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <vector>
+
+namespace macx::test {
+
+class HostResource final : public gpu::Resource {
+public:
+    HostResource(gpu::HeapType heap, const gpu::ResourceDesc& desc, gpu::ResourceState state)
+        : Resource(heap, desc, state) {
+        if (isTexture()) {
+            for (uint32_t mip = 0; mip < desc.mipLevels; ++mip) {
+                mips_.emplace_back(size_t{rowBytes(mip)} * height(mip));
+            }
+            return;
+        }
+        static std::atomic<uint64_t> next{0x1'0000'0000};
+        address_ = next.fetch_add((desc.width + 0xFFFF) & ~uint64_t{0xFFFF});
+        const size_t size = static_cast<size_t>(mappedSize());
+        memory_.reset(static_cast<uint8_t*>(::operator new(size, kPage)));
+        std::memset(memory_.get(), 0, size);
+    }
+
+    uint64_t gpuAddress() const override { return address_; }
+    void* map() override {
+        if (heap() == gpu::HeapType::Default) {
+            throw gpu::GpuError("Map called on a default-heap resource");
+        }
+        return memory_.get();
+    }
+
+    uint8_t* bytes() const { return memory_.get(); }
+    std::vector<uint8_t>& mip(uint32_t level) { return mips_[level]; }
+    uint32_t rowBytes(uint32_t level) const {
+        return std::max(static_cast<uint32_t>(desc().width) >> level, 1u) *
+               gpu::bytesPerTexel(desc().format);
+    }
+    uint32_t height(uint32_t level) const { return std::max(desc().height >> level, 1u); }
+
+private:
+    static constexpr std::align_val_t kPage{4096};
+    struct Free {
+        void operator()(uint8_t* memory) const { ::operator delete(memory, kPage); }
+    };
+    uint64_t address_ = 0;
+    std::unique_ptr<uint8_t, Free> memory_;
+    std::vector<std::vector<uint8_t>> mips_;
+};
+
+class HostDescriptorHeap final : public gpu::DescriptorHeap {
+    using DescriptorHeap::DescriptorHeap;
+    void updated(uint32_t, const gpu::Descriptor&) override {}
+};
+
+class HostFence final : public gpu::Fence {
+public:
+    explicit HostFence(uint64_t value) : value_(value) {}
+    uint64_t completedValue() const override { return value_; }
+    bool wait(uint64_t value, uint64_t) override { return value_ >= value; }
+    void signal(uint64_t value) override { value_ = value; }
+
+private:
+    uint64_t value_;
+};
+
+class HostQueue final : public gpu::CommandQueue {
+public:
+    explicit HostQueue(std::vector<gpu::DrawCall>& draws) : draws_(draws) {}
+
+    using CommandQueue::execute;
+    void execute(std::span<gpu::CommandList* const> lists) override {
+        for (const gpu::CommandList* list : lists) {
+            for (const gpu::Pass& pass : *list->passes()) {
+                std::visit([this](const auto& p) { run(p); }, pass);
+            }
+        }
+    }
+    void signal(gpu::Fence& fence, uint64_t value) override { fence.signal(value); }
+    void wait(gpu::Fence& fence, uint64_t value) override {
+        if (fence.completedValue() < value) {
+            throw gpu::GpuError("this synchronous queue would wait forever");
+        }
+    }
+
+private:
+    static HostResource& host(const gpu::ResourcePtr& resource) {
+        return static_cast<HostResource&>(*resource);
+    }
+    void run(const gpu::ResourceBarrier& barrier) {
+        if (barrier.resource->isTexture() && barrier.resource->state() != barrier.before &&
+            barrier.resource->state() != gpu::ResourceState::Common) {
+            throw gpu::GpuError("barrier from the wrong state");
+        }
+        barrier.resource->setState(barrier.after);
+    }
+    void run(const gpu::RenderPass& pass) {
+        for (const gpu::ColorAttachment& color : pass.colors) {
+            if (!color.clear) {
+                continue;
+            }
+            if (color.format != gpu::Format::R8G8B8A8_Unorm) {
+                throw gpu::UnimplementedGpuFeature("clearing this format on the test device");
+            }
+            std::vector<uint8_t>& texels = host(color.resource).mip(color.mip);
+            for (size_t i = 0; i < texels.size(); ++i) {
+                const float value = std::clamp((*color.clear)[i % 4], 0.0f, 1.0f);
+                texels[i] = static_cast<uint8_t>(std::lround(value * 255));
+            }
+        }
+        if (pass.depth && pass.depth->clear) {
+            std::vector<uint8_t>& texels = host(pass.depth->resource).mip(0);
+            for (size_t i = 0; i < texels.size(); i += sizeof(float)) {
+                std::memcpy(texels.data() + i, &*pass.depth->clear, sizeof(float));
+            }
+        }
+        draws_.insert(draws_.end(), pass.draws.begin(), pass.draws.end());
+    }
+    void run(const gpu::CopyPass& pass) {
+        for (const auto& copy : pass.copies) {
+            if (const auto* buffer = std::get_if<gpu::BufferCopy>(&copy)) {
+                std::memcpy(host(buffer->dest).bytes() + buffer->destOffset,
+                            host(buffer->source).bytes() + buffer->sourceOffset,
+                            static_cast<size_t>(buffer->size));
+                continue;
+            }
+            const auto& texture = std::get<gpu::TextureCopy>(copy);
+            HostResource& image = host(texture.texture);
+            const uint32_t row = image.rowBytes(texture.mip);
+            for (uint32_t y = 0; y < image.height(texture.mip); ++y) {
+                uint8_t* texels = image.mip(texture.mip).data() + size_t{y} * row;
+                uint8_t* linear = host(texture.buffer).bytes() + texture.footprint.offset +
+                                  size_t{y} * texture.footprint.rowPitch;
+                std::memcpy(texture.toTexture ? texels : linear,
+                            texture.toTexture ? linear : texels, row);
+            }
+        }
+    }
+
+    std::vector<gpu::DrawCall>& draws_;
+};
+
+class HostDevice final : public gpu::Device {
+public:
+    std::vector<gpu::DrawCall> draws; // Every draw executed so far.
+
+    std::string name() const override { return "test device"; }
+    gpu::ResourcePtr createResource(gpu::HeapType heap, const gpu::ResourceDesc& desc,
+                                    gpu::ResourceState state) override {
+        gpu::validateResourceDesc(heap, desc);
+        return std::make_shared<HostResource>(heap, desc, state);
+    }
+    gpu::DescriptorHeapPtr createDescriptorHeap(gpu::DescriptorHeapType type, uint32_t count,
+                                                bool shaderVisible) override {
+        return std::make_shared<HostDescriptorHeap>(type, count, shaderVisible);
+    }
+    gpu::PipelineStatePtr createGraphicsPipeline(const gpu::GraphicsPipelineDesc& desc,
+                                                 gpu::RootSignaturePtr rootSignature) override {
+        gpu::validatePipelineDesc(desc);
+        return std::make_shared<gpu::PipelineState>(desc, std::move(rootSignature));
+    }
+    std::unique_ptr<gpu::Fence> createFence(uint64_t value) override {
+        return std::make_unique<HostFence>(value);
+    }
+    std::unique_ptr<gpu::CommandQueue> createCommandQueue() override {
+        return std::make_unique<HostQueue>(draws);
+    }
+    std::unique_ptr<gpu::SwapChain> createSwapChain(gpu::CommandQueue&, void*, gpu::Format,
+                                                    uint32_t, uint32_t, uint32_t) override {
+        throw gpu::UnimplementedGpuFeature("swap chains on the test device");
+    }
+    bool supportsDescriptorTables() const override { return true; }
+    void* nativeDevice() const override { return nullptr; }
+    void setCommandLogging(bool) override {}
+};
+
+} // namespace macx::test

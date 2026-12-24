@@ -12,7 +12,19 @@ permissions:
   contents: read
 
 jobs:
+  samples:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
+      - run: mkdir samples-out && samples/gdk/build.sh samples-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: samples
+          path: samples-out
+
   macos:
+    needs: samples # Guest programs, compiled where the toolchain is quick to install.
     runs-on: macos-15 # Apple Silicon
     steps:
       - uses: actions/checkout@v4
@@ -21,6 +33,18 @@ jobs:
       - run: cmake -S . -B build -G Ninja -DMACX_WERROR=ON
       - run: cmake --build build -- -k 0 # Report every error, not just the first.
       - run: ctest --test-dir build --output-on-failure --verbose
+      - uses: actions/download-artifact@v4
+        with:
+          name: samples
+          path: samples-out
+      - name: Guest Direct3D 12 on the GPU
+        run: build/macx-run --verbose samples-out/d3d12_clear.exe
+      - name: Guest XAudio2 on the default output
+        run: |
+          code=0
+          build/macx-run --verbose samples-out/xaudio2_tone.exe || code=$?
+          # Not every runner has an audio device. test_audio_sink covers the rest without one.
+          if [ $code -eq 3 ]; then echo "::warning::no audio device on this runner"; else exit $code; fi
       - name: App starts and stays up
         run: |
           build/MacX.app/Contents/MacOS/MacX > app.log 2>&1 &
@@ -45,6 +69,7 @@ jobs:
         sanitizer: [MACX_SANITIZE, MACX_TSAN]
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
       - run: cmake -S . -B build -DMACX_WERROR=ON -D${{ matrix.sanitizer }}=ON
       - run: cmake --build build --parallel -- -k # Report every error, not just the first.
       - run: ctest --test-dir build --output-on-failure

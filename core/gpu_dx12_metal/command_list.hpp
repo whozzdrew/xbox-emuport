@@ -92,6 +92,11 @@ struct ResourceBarrier { // A transition. Metal's hazard tracking does the synch
 
 using Pass = std::variant<RenderPass, CopyPass, ResourceBarrier>;
 
+struct DescriptorRef {
+    const DescriptorHeap* heap = nullptr;
+    uint32_t index = 0;
+};
+
 class CommandList {
 public:
     CommandList() = default; // Created open, like ID3D12GraphicsCommandList.
@@ -119,6 +124,8 @@ public:
     // Descriptors come from consecutive entries of `rtvHeap`. `dsvHeap` may be null.
     void omSetRenderTargets(const DescriptorHeap* rtvHeap, uint32_t firstRtv, uint32_t rtvCount,
                             const DescriptorHeap* dsvHeap = nullptr, uint32_t dsv = 0);
+    // The same with descriptors from anywhere. A null `dsv` means none.
+    void omSetRenderTargets(std::span<const DescriptorRef> rtvs, const DescriptorRef* dsv);
     void clearRenderTargetView(const DescriptorHeap& heap, uint32_t rtv,
                                const std::array<float, 4>& color);
     void clearDepthStencilView(const DescriptorHeap& heap, uint32_t dsv, float depth);

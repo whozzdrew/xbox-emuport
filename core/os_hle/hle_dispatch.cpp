@@ -3,6 +3,7 @@
 #include "common/log.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cinttypes>
 #include <utility>
 
@@ -55,6 +56,11 @@ uint64_t HleCall::arg(size_t index) const {
     }
 }
 
+float HleCall::argFloat(size_t index) const {
+    const uint64_t raw = index < 4 ? cpu_.xmm[index].lo : arg(index);
+    return std::bit_cast<float>(static_cast<uint32_t>(raw));
+}
+
 HleDispatcher::HleDispatcher(GuestMemory& memory) : memory_(memory) {
     // Readable so that guests can inspect import targets; filled with INT3 because no backend
     // executes these bytes while attached.
@@ -73,7 +79,11 @@ void HleDispatcher::add(std::string_view module, std::string_view name, HleFunct
 GuestAddr HleDispatcher::resolve(const ImportRef& import) {
     const std::string name =
         import.ordinal ? strf("#%u", static_cast<unsigned>(*import.ordinal)) : import.name;
-    return slotFor(makeKey(import.module, name), import.displayName());
+    const std::string key = makeKey(import.module, name);
+    if (!addresses_.contains(key) && !functions_.contains(key)) {
+        log(LogChannel::Hle, LogLevel::Warning, "no implementation for " + import.displayName());
+    }
+    return slotFor(key, import.displayName());
 }
 
 GuestAddr HleDispatcher::resolve(std::string_view module, std::string_view name) {
@@ -90,9 +100,6 @@ GuestAddr HleDispatcher::slotFor(const std::string& key, const std::string& disp
     }
     const auto function = functions_.find(key);
     const bool implemented = function != functions_.end();
-    if (!implemented) {
-        log(LogChannel::Hle, LogLevel::Warning, "no implementation for " + displayName);
-    }
     const GuestAddr address = kSlotBase + slots_.size() * kSlotSize;
     slots_.push_back({displayName, implemented ? function->second : HleFunction()});
     addresses_.emplace(key, address);

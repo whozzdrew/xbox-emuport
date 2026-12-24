@@ -134,11 +134,23 @@ struct SamplerDesc {
 
 // --- Root signatures and pipelines ---------------------------------------------------------------
 
+struct DescriptorRange {
+    enum class Type : uint32_t { Srv = 0, Uav = 1, Cbv = 2, Sampler = 3 };
+    Type type = Type::Srv;
+    uint32_t count = 0;
+    uint32_t baseShaderRegister = 0;
+    uint32_t registerSpace = 0;
+    uint32_t tableOffset = 0; // In descriptors, from the start of the table.
+};
 struct RootParameter {
     enum class Type : uint32_t { DescriptorTable = 0, Constants = 1, Cbv = 2, Srv = 3 };
     Type type = Type::Constants;
     uint32_t count = 0; // 32-bit constants, or descriptors in the table. Unused for CBV and SRV.
     DescriptorHeapType heapType = DescriptorHeapType::CbvSrvUav; // DescriptorTable only.
+    // Where HLSL sees the parameter. Only shader translation needs these: MSL uses the slots below.
+    uint32_t shaderRegister = 0;
+    uint32_t registerSpace = 0;
+    std::vector<DescriptorRange> ranges{}; // DescriptorTable only.
 };
 using RootSignatureDesc = std::vector<RootParameter>;
 
@@ -176,7 +188,7 @@ struct InputElement {
 struct ShaderBytecode {
     std::string msl; // Metal Shading Language source.
     std::string entryPoint;
-    std::vector<uint8_t> dxil; // Accepted by no backend yet: creating the pipeline throws.
+    std::vector<uint8_t> dxil; // No backend accepts it: see IShaderTranslator.
 };
 struct GraphicsPipelineDesc {
     ShaderBytecode vs, ps;
