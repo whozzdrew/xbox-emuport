@@ -210,8 +210,8 @@ public:
 void validateResourceDesc(HeapType heap, const ResourceDesc& desc);
 void validatePipelineDesc(const GraphicsPipelineDesc& desc);
 
-// The default Metal device. Throws GpuError if there is none. Every Apple Silicon Mac supports
-// everything here; the GPU of a macOS virtual machine lacks descriptor tables.
+// The default Metal device. Throws GpuError if there is none. Descriptor
+// tables need tier 2 argument buffers, which every Apple Silicon Mac has.
 std::unique_ptr<Device> createMetalDevice();
 
 } // namespace macx::gpu

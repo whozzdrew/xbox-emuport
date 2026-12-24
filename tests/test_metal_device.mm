@@ -1,5 +1,5 @@
 // The graphics layer and the guest Direct3D 12 interfaces on the real GPU, checked by reading back
-// pixels. Parts that the GPU cannot do, as on virtual machines, are reported and left out.
+// pixels. Without descriptor tables, the parts that need them are reported and left out.
 #include "common/log.hpp"
 #include "gpu_dx12_metal/test_scene.hpp"
 #include "tests/check.hpp"

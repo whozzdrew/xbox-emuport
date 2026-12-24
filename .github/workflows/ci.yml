@@ -42,7 +42,7 @@ jobs:
       - name: Guest XAudio2 on the default output
         run: |
           code=0
-          build/macx-run --verbose samples-out/xaudio2_tone.exe || code=$?
+          build/macx-run samples-out/xaudio2_tone.exe || code=$?
           # Not every runner has an audio device. test_audio_sink covers the rest without one.
           if [ $code -eq 3 ]; then echo "::warning::no audio device on this runner"; else exit $code; fi
       - name: App starts and stays up
