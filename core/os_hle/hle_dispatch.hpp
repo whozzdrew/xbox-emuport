@@ -1,0 +1,105 @@
+// HLE dispatch table: binds guest imports to host implementations.
+//
+// Every distinct import gets a 16-byte slot in a reserved guest range, and its IAT entry points at
+// that slot. The CPU backend hands control to the dispatcher when RIP enters the range, so the
+// mechanism is independent of how guest code is executed.
+#pragma once
+
+#include "common/guest_memory.hpp"
+#include "cpu_x86/cpu_backend.hpp"
+#include "os_hle/pe_loader.hpp"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace macx::os {
+
+// The guest reached an import, syscall or OS feature with no implementation. This is the explicit
+// boundary of the HLE layer: nothing is ever silently faked.
+class UnimplementedSyscallException : public std::runtime_error {
+public:
+    UnimplementedSyscallException(std::string function, std::array<uint64_t, 4> args,
+                                  GuestAddr caller);
+    explicit UnimplementedSyscallException(std::string feature);
+
+    const std::string& function() const { return function_; }
+    const std::array<uint64_t, 4>& args() const { return args_; } // RCX, RDX, R8, R9
+    GuestAddr caller() const { return caller_; }
+
+private:
+    std::string function_;
+    std::array<uint64_t, 4> args_{};
+    GuestAddr caller_ = 0;
+};
+
+// One guest-to-host call, seen through the Microsoft x64 calling convention.
+class HleCall {
+public:
+    HleCall(cpu::CpuState& cpu, GuestMemory& memory) : cpu_(cpu), memory_(memory) {}
+
+    uint64_t arg(size_t index) const;
+    uint32_t arg32(size_t index) const { return static_cast<uint32_t>(arg(index)); }
+    void setReturn(uint64_t value) { cpu_.gpr[cpu::RAX] = value; }
+
+    cpu::CpuState& cpu() { return cpu_; }
+    GuestMemory& memory() { return memory_; }
+
+    // Ends guest execution after this call instead of returning to the guest.
+    void stop() { stopped_ = true; }
+    bool stopped() const { return stopped_; }
+
+private:
+    cpu::CpuState& cpu_;
+    GuestMemory& memory_;
+    bool stopped_ = false;
+};
+
+using HleFunction = std::function<void(HleCall&)>;
+
+class HleDispatcher {
+public:
+    explicit HleDispatcher(GuestMemory& memory);
+
+    // Module names are case-insensitive. API-set and Xbox kernel names alias kernel32.dll.
+    // Must precede the resolve() of the same function.
+    void add(std::string_view module, std::string_view name, HleFunction function);
+
+    // Returns the guest address for an import. Unimplemented functions resolve too, and throw
+    // UnimplementedSyscallException if the guest calls them.
+    GuestAddr resolve(const ImportRef& import);
+    GuestAddr resolve(std::string_view module, std::string_view name);
+
+    // Installs the host-call range and the syscall handler on a backend.
+    void attach(cpu::ICpuBackend& backend);
+
+    // The import a slot belongs to, for debuggers. Empty if the address is not a slot.
+    std::string describe(GuestAddr address) const;
+
+private:
+    static constexpr GuestAddr kSlotBase = 0x7FF0'0000'0000;
+    static constexpr uint64_t kSlotSize = 16;
+    static constexpr uint64_t kMaxSlots = 65536;
+
+    struct Slot {
+        std::string name;
+        HleFunction function; // Empty if unimplemented.
+    };
+
+    GuestAddr slotFor(const std::string& key, const std::string& displayName);
+    cpu::HookAction onHostCall(cpu::CpuState& state);
+    [[noreturn]] void onSyscall(cpu::CpuState& state);
+
+    GuestMemory& memory_;
+    std::unordered_map<std::string, HleFunction> functions_;
+    std::unordered_map<std::string, GuestAddr> addresses_;
+    std::vector<Slot> slots_;
+};
+
+} // namespace macx::os
