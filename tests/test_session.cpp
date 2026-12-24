@@ -81,6 +81,8 @@ int main() {
         session.reset();
         CHECK(session.snapshot().state == State::Paused && !session.snapshot().exitCode);
         session.setTracing(true);
+        session.step();
+        CHECK(logged(LogChannel::Cpu, "sub rsp, 0x38"));
         session.run();
         CHECK(reaches(session, State::Finished));
         CHECK(logged(LogChannel::Cpu, "mov ecx, 0xfffffff5"));

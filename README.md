@@ -10,9 +10,15 @@ does not decrypt or load retail packages.
 | --- | --- |
 | `core/common` | Guest address space (software MMU), logging |
 | `core/cpu_x86` | Interpreter for integer x86-64 and SSE moves; decoder, disassembler, trace hook |
-| `core/os_hle` | PE32+ loader, TEB/PEB, HLE dispatch, a small set of kernel32/ntdll functions |
-| `core/io_audio_input` | GameController to XInput/GameInput bridge. Audio not started |
-| `core/gpu_dx12_metal`, `app/macos_ui` | Not started |
+| `core/os_hle` | PE32+ loader, TEB/PEB, HLE dispatch, a small set of kernel32/ntdll functions, `XInputGetState` |
+| `core/io_audio_input` | GameController to XInput/GameInput bridge; `AVAudioEngine` PCM sink |
+| `core/gpu_dx12_metal` | Direct3D 12 style device, command lists, descriptor heaps and swap chain on Metal 3 |
+| `app/macos_ui` | MacX.app: viewport, debug console, registers, run/pause/step/reset |
+
+**Guest programs cannot draw or play sound yet.** The graphics layer is a C++ interface with
+Direct3D 12 semantics and takes shaders as Metal source. The guest-facing COM interfaces and a DXIL
+shader translator do not exist, and no guest audio API is connected. The app's Debug menu has
+self-tests for both paths, which are host code and do not involve the guest.
 
 Anything unsupported stops with a report: an unknown import or raw syscall raises
 `UnimplementedSyscallException` with its arguments, and an unknown instruction stops the CPU with its
@@ -21,15 +27,16 @@ exceptions, DLL loading, TLS callbacks.
 
 ## Build
 
-Needs CMake 3.24+ and the Xcode command line tools.
+Needs Xcode, CMake 3.24+ and Ninja (`brew install cmake ninja`).
 
 ```sh
-cmake -S . -B build
-cmake --build build --parallel
+cmake -S . -B build -G Ninja
+cmake --build build
 ctest --test-dir build --output-on-failure
+open build/MacX.app
 ```
 
-For an Xcode project (needs full Xcode), configure with `cmake -S . -B build-xcode -G Xcode`. The
+CMake builds Swift only with Ninja or Xcode (`-G Xcode`); other generators skip the app. The
 portable core also builds on Linux, where `test_cpu_native` checks the interpreter against the host
 x86-64 CPU.
 
@@ -42,7 +49,14 @@ samples/hello/build.sh build
 build/macx-run --verbose build/hello.exe
 ```
 
-`--trace` logs every instruction and `--max-instructions N` bounds the run.
+`--trace` logs every instruction and `--max-instructions N` bounds the run. In the app, use
+File → Load Homebrew PE32+ (.exe).
+
+## Shader binding convention
+
+Root parameter N is `[[buffer(N)]]`, vertex buffer slot S is `[[buffer(16 + S)]]`, and input element
+N is `[[attribute(N)]]`. A descriptor table is an array of 24-byte entries (`DescriptorEntry` in
+`core/gpu_dx12_metal/device.hpp`); `test_scene.cpp` shows the matching Metal declarations.
 
 ## Design notes
 
@@ -52,3 +66,6 @@ build/macx-run --verbose build/hello.exe
 - **HLE calls are backend-neutral.** Each import resolves to a slot in a reserved guest range; a
   backend calls the dispatcher when RIP enters it. A JIT needs only to honour the contract in
   `core/cpu_x86/cpu_backend.hpp`.
+- **Command lists are planned before Metal sees them.** Recording validates state and groups draws
+  into render passes, turning clears into load actions. That part is portable and tested on Linux;
+  `metal_device.mm` only replays the result.

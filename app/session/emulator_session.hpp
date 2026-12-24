@@ -67,6 +67,7 @@ private:
     std::unique_ptr<os::GuestProcess> makeProcess(const os::PeFile& file);
     void workerMain();
     void pauseLocked(std::unique_lock<std::mutex>& lock);
+    void applyTracing(); // Call with the lock held and the guest stopped.
     // Runs the guest and folds the outcome into snapshot_. The caller has exclusive use of
     // process_, either by holding the lock or by being the worker while state is Running.
     Snapshot execute(uint64_t maxInstructions, Snapshot next);

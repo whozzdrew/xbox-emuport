@@ -93,6 +93,7 @@ void EmulatorSession::pauseLocked(std::unique_lock<std::mutex>& lock) {
 void EmulatorSession::step() {
     std::lock_guard lock(mutex_);
     if (snapshot_.state == State::Paused) {
+        applyTracing();
         Snapshot next = execute(1, snapshot_);
         if (next.state == State::Running) {
             next.state = State::Paused;
@@ -113,6 +114,18 @@ EmulatorSession::Snapshot EmulatorSession::snapshot() const {
     return snapshot_;
 }
 
+void EmulatorSession::applyTracing() {
+    if (tracing_ == traceInstalled_) {
+        return;
+    }
+    traceInstalled_ = tracing_;
+    process_->backend().setTraceHook(
+        tracing_ ? cpu::TraceHook([](const cpu::CpuState&, const cpu::DecodedInst& inst) {
+            log(LogChannel::Cpu, LogLevel::Debug, cpu::formatTraceLine(inst));
+        })
+                 : cpu::TraceHook());
+}
+
 void EmulatorSession::workerMain() {
     std::unique_lock lock(mutex_);
     for (;;) {
@@ -121,15 +134,7 @@ void EmulatorSession::workerMain() {
             return;
         }
         while (snapshot_.state == State::Running && !pauseRequested_) {
-            if (tracing_ != traceInstalled_) {
-                traceInstalled_ = tracing_;
-                process_->backend().setTraceHook(
-                    tracing_ ? cpu::TraceHook([](const cpu::CpuState&,
-                                                 const cpu::DecodedInst& inst) {
-                        log(LogChannel::Cpu, LogLevel::Debug, cpu::formatTraceLine(inst));
-                    })
-                             : cpu::TraceHook());
-            }
+            applyTracing();
             Snapshot current = snapshot_;
             lock.unlock();
             current = execute(kSlice, std::move(current));
