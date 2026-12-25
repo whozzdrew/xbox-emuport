@@ -25,7 +25,13 @@ jobs:
 
   macos:
     needs: samples # Guest programs, compiled where the toolchain is quick to install.
-    runs-on: macos-15 # Apple Silicon
+    # Both are Apple Silicon. They have separate pools of machines, so if GitHub has none free for one
+    # of them, the other can still report.
+    runs-on: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [macos-15, macos-26]
     steps:
       - uses: actions/checkout@v4
       - run: clang++ --version && swiftc --version && cmake --version
@@ -61,7 +67,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: app-screenshot
+          name: app-screenshot-${{ matrix.image }}
           path: app.png
           if-no-files-found: ignore
 
