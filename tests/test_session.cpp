@@ -134,6 +134,36 @@ int main() {
         CHECK(reaches(session, State::Finished));
         CHECK(session.snapshot().status.find("invalid opcode") != std::string::npos);
 
+        // A guest that waits can be paused, stepped and continued. Event 0x100 is the first handle.
+        ImageBuilder waiting;
+        waiting.imports = {"CreateEventA", "WaitForSingleObject", "ExitProcess"};
+        waiting.emit({0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31,
+                      0xC9}); // sub rsp, 0x28; four null arguments
+        waiting.callImport(0);
+        waiting.emit({0x48, 0x89, 0xC1, 0xBA, 0x60, 0xEA, 0x00, 0x00}); // One minute
+        waiting.callImport(1);
+        waiting.emit({0x89, 0xC1});
+        waiting.callImport(2);
+        os::GuestProcess* process = nullptr;
+        EmulatorSession waiter([&](os::GuestProcess& p) { process = &p; });
+        waiter.load(image(waiting));
+        waiter.run();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        waiter.pause();
+        CHECK(waiter.snapshot().state == State::Paused);
+        CHECK(waiter.snapshot().nextInstruction == "HLE KERNEL32.dll!WaitForSingleObject");
+        const uint64_t before = waiter.snapshot().instructions;
+        waiter.step();
+        CHECK(waiter.snapshot().instructions == before);
+        CHECK(waiter.snapshot().nextInstruction == "HLE KERNEL32.dll!WaitForSingleObject");
+        const auto event = process->events().find(waiter.snapshot().cpu.gpr[cpu::RCX]);
+        CHECK(event != nullptr);
+        waiter.run();
+        if (event) {
+            event->set();
+        }
+        CHECK(reaches(waiter, State::Finished) && waiter.snapshot().exitCode == 0u);
+
         // Unimplemented imports are reported, not fatal to the host.
         ImageBuilder unknown;
         unknown.imports = {"CreateFiberEx"};

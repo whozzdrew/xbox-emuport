@@ -9,6 +9,7 @@
 #include "tests/check.hpp"
 #include "tests/container_builder.hpp"
 #include "tests/guest_caller.hpp"
+#include "tests/image_builder.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -389,7 +390,33 @@ private:
         CHECK(g.call.hresult(9, {g.fence, 5, 0}) == 0);
         CHECK(g.call.hresult(queue_slot::Wait, {g.queue, g.fence, 5}) == 0);
         CHECK(contains(boundary([&] { g.call.hresult(9, {g.fence, 6, 0}); }), "nothing will signal"));
-        CHECK(contains(boundary([&] { g.call.hresult(9, {g.fence, 5, 0x44}); }), "event"));
+        CHECK(g.call.hresult(9, {g.fence, 5, 0x9999}) == kInvalidArg); // Not an event
+
+        // For the thread's last error, which CreateEvent sets.
+        g.process.load(os::PeFile::parse(test::helloImage().build(), "test.exe"));
+        // Events, set by the GPU. An auto-reset one is set again by each completion.
+        const auto kernel = [&](const char* name,
+                                std::initializer_list<test::GuestCaller::Arg> args) {
+            return g.call.import("kernel32.dll", name, args);
+        };
+        constexpr uint32_t kInfinite = 0xFFFFFFFF;
+        const uint32_t event = kernel("CreateEventA", {0, 0, 0, 0});
+        CHECK(g.call.hresult(9, {g.fence, 3, event}) == 0); // Completed long ago
+        CHECK(kernel("WaitForSingleObject", {event, kInfinite}) == 0);
+        for (uint64_t value = 6; value < 26; ++value) {
+            CHECK(g.call.hresult(queue_slot::Signal, {g.queue, g.fence, value}) == 0);
+            CHECK(g.call.hresult(9, {g.fence, value, event}) == 0);
+            CHECK(kernel("WaitForSingleObject", {event, kInfinite}) == 0);
+            CHECK(g.call.method(8, {g.fence}) == value);
+        }
+        // Asking before the signal, which does not count as something to wait for.
+        CHECK(g.call.hresult(9, {g.fence, 27, event}) == 0);
+        CHECK(contains(boundary([&] { kernel("WaitForSingleObject", {event, kInfinite}); }),
+                       "nothing will set"));
+        CHECK(g.call.hresult(queue_slot::Signal, {g.queue, g.fence, 26}) == 0);
+        CHECK(kernel("WaitForSingleObject", {event, 20}) == 0x102); // WAIT_TIMEOUT
+        CHECK(g.call.hresult(queue_slot::Signal, {g.queue, g.fence, 27}) == 0);
+        CHECK(kernel("WaitForSingleObject", {event, kInfinite}) == 0);
     }
 
     void testRecordingErrors() {

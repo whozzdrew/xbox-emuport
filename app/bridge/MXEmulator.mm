@@ -6,11 +6,13 @@
 #include "app/session/emulator_session.hpp"
 #include "app/session/host_devices.hpp"
 #include "app/session/log_buffer.hpp"
+#include "app/session/mac_keys.hpp"
 #include "app/session/viewport.hpp"
 #include "common/log.hpp"
 #include "gpu_dx12_metal/test_scene.hpp"
 #include "io_audio_input/audio_sink.hpp"
 #include "io_audio_input/xinput_bridge.hpp"
+#include "os_hle/window_input.hpp"
 #include "os_hle/xinput_api.hpp"
 
 #include <algorithm>
@@ -191,6 +193,8 @@ static_assert(static_cast<int>(app::EmulatorSession::State::Finished) == MXRunSt
     std::unique_ptr<audio::AudioSink> _audio;
     std::unique_ptr<TestScenePlayer> _testScene;
     std::unique_ptr<app::EmulatorSession> _session;
+    std::shared_ptr<os::InputQueue> _input;
+    CGVector _scrolled; // Wheel units too small to report yet.
 }
 
 - (instancetype)init {
@@ -202,12 +206,13 @@ static_assert(static_cast<int>(app::EmulatorSession::State::Finished) == MXRunSt
         _controllers = std::make_shared<input::XInputBridge>();
         _device = app::openMetalDevice();
         _viewport = std::make_shared<app::Viewport>();
+        _input = std::make_shared<os::InputQueue>();
         _session = std::make_unique<app::EmulatorSession>(
-            [controllers = _controllers, device = _device,
-             viewport = _viewport](os::GuestProcess& process) {
-                app::addHostDevices(process, device, [viewport](uint32_t, uint32_t) {
-                    return viewport->acquireForGuest();
-                });
+            [controllers = _controllers, device = _device, viewport = _viewport,
+             input = _input](os::GuestProcess& process) {
+                app::addHostDevices(
+                    process, device,
+                    [viewport](uint32_t, uint32_t) { return viewport->acquireForGuest(); }, input);
                 os::registerXInput(process.hle(),
                                    [controllers](uint32_t user, input::XINPUT_STATE& state) {
                                        return controllers->getState(user, state);
@@ -285,6 +290,80 @@ static_assert(static_cast<int>(app::EmulatorSession::State::Finished) == MXRunSt
         [out addObject:[[MXLogEntry alloc] initWithEntry:entry]];
     }
     return out;
+}
+
+- (BOOL)takesInput {
+    return _session->snapshot().state == app::EmulatorSession::State::Running;
+}
+
+- (BOOL)pressKey:(unsigned short)keyCode characters:(NSString*)characters {
+    const auto key = app::windowsKey(keyCode);
+    if (!key || ![self takesInput]) {
+        return NO;
+    }
+    // Windows would send a longer text as several messages. No single key types one here.
+    const auto typed =
+        static_cast<char16_t>(characters.length == 1 ? [characters characterAtIndex:0] : 0);
+    _input->keyDown(*key, app::windowsCharacter(typed));
+    return YES;
+}
+
+- (void)releaseKey:(unsigned short)keyCode {
+    if (const auto key = app::windowsKey(keyCode)) {
+        _input->keyUp(*key);
+    }
+}
+
+- (void)changeModifierKey:(unsigned short)keyCode flags:(NSUInteger)modifierFlags {
+    if (keyCode == app::kMacCapsLock) { // Reported when it turns on or off, not when released.
+        [self pressKey:keyCode characters:nil];
+        [self releaseKey:keyCode];
+    } else if (const auto down = app::isModifierDown(keyCode, modifierFlags)) {
+        if (*down) {
+            [self pressKey:keyCode characters:nil];
+        } else {
+            [self releaseKey:keyCode];
+        }
+    }
+}
+
+- (void)moveMouseTo:(CGPoint)position {
+    if ([self takesInput]) {
+        _input->mouseMove({position.x, position.y});
+    }
+}
+
+- (void)pressMouseButton:(NSInteger)button at:(CGPoint)position {
+    if (button >= 0 && button <= static_cast<NSInteger>(os::MouseButton::X2) && [self takesInput]) {
+        _input->buttonDown(static_cast<os::MouseButton>(button), {position.x, position.y});
+    }
+}
+
+- (void)releaseMouseButton:(NSInteger)button at:(CGPoint)position {
+    if (button >= 0 && button <= static_cast<NSInteger>(os::MouseButton::X2)) {
+        _input->buttonUp(static_cast<os::MouseButton>(button), {position.x, position.y});
+    }
+}
+
+- (void)scrollBy:(CGVector)lines at:(CGPoint)position {
+    if (![self takesInput]) {
+        return;
+    }
+    constexpr CGFloat kNotch = 120;
+    const auto report = [&](CGFloat& pending, CGFloat units, bool horizontal) {
+        pending += units;
+        const CGFloat whole = std::clamp(std::trunc(pending), CGFloat{-32767}, CGFloat{32767});
+        if (whole != 0) {
+            pending -= whole;
+            _input->wheel(static_cast<int16_t>(whole), horizontal, {position.x, position.y});
+        }
+    };
+    report(_scrolled.dy, lines.dy * kNotch, false);
+    report(_scrolled.dx, -lines.dx * kNotch, true); // AppKit counts leftward scrolling as positive.
+}
+
+- (void)releaseAllInput {
+    _input->releaseAll();
 }
 
 - (BOOL)isRenderingTestScene {

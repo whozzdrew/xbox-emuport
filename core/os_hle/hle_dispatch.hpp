@@ -10,6 +10,7 @@
 #include "os_hle/pe_loader.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -44,7 +45,9 @@ private:
 // One guest-to-host call, seen through the Microsoft x64 calling convention.
 class HleCall {
 public:
-    HleCall(cpu::CpuState& cpu, GuestMemory& memory) : cpu_(cpu), memory_(memory) {}
+    HleCall(cpu::CpuState& cpu, GuestMemory& memory,
+            std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now())
+        : cpu_(cpu), memory_(memory), startedAt_(startedAt) {}
 
     uint64_t arg(size_t index) const;
     uint32_t arg32(size_t index) const { return static_cast<uint32_t>(arg(index)); }
@@ -61,6 +64,12 @@ public:
     using Continuation = std::function<void(HleCall&, uint64_t result)>;
     void callGuest(GuestAddr function, const std::array<uint64_t, 4>& args, Continuation then);
 
+    // Leaves the call unfinished: the guest makes it again, from the same state, when it next runs.
+    // Not for use after callGuest. See GuestProcess::block.
+    void retryLater() { retry_ = true; }
+    // When the guest first made this call, however often it has been retried.
+    std::chrono::steady_clock::time_point startedAt() const { return startedAt_; }
+
     // Ends guest execution after this call instead of returning to the guest.
     void stop() { stopped_ = true; }
     bool stopped() const { return stopped_; }
@@ -75,7 +84,9 @@ private:
 
     cpu::CpuState& cpu_;
     GuestMemory& memory_;
+    std::chrono::steady_clock::time_point startedAt_;
     bool stopped_ = false;
+    bool retry_ = false;
     std::optional<GuestCall> guestCall_;
 };
 
@@ -122,6 +133,13 @@ private:
         HleCall::Continuation then;
     };
 
+    // A call to be retried. Recognized by where it is, as nothing else can run in between.
+    struct Unfinished {
+        GuestAddr rip;
+        GuestAddr rsp;
+        std::chrono::steady_clock::time_point startedAt;
+    };
+
     cpu::HookAction invoke(cpu::CpuState& state, Suspended frame, const HleFunction& body);
     cpu::HookAction onGuestReturn(cpu::CpuState& state);
     GuestAddr slotFor(const std::string& key, const std::string& displayName);
@@ -134,6 +152,7 @@ private:
     std::deque<Slot> slots_; // Not a vector: functions may add slots while one of them runs.
     GuestAddr guestReturn_ = 0; // The slot that guest code called by the host returns to.
     std::vector<Suspended> suspended_;
+    std::optional<Unfinished> unfinished_;
 };
 
 } // namespace macx::os

@@ -16,4 +16,5 @@ build() { # name, libraries...
 }
 build d3d12_clear -ld3d12
 build dxgi_window -ld3d12 -ldxgi -luser32
+build window_input -luser32
 build xaudio2_tone -lxaudio2_8

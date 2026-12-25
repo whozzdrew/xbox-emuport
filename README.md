@@ -15,8 +15,8 @@ does not decrypt or load retail packages.
 | `core/gpu_dx12_metal` | `d3d12.dll` and `dxgi.dll` COM interfaces over a Direct3D 12 style device, command lists, descriptor heaps and swap chain on Metal 3 |
 | `app/macos_ui` | MacX.app: viewport, debug console, registers, run/pause/step/reset |
 
-**Guest programs can open a window, clear and copy to it with the GPU, and play sound. They cannot
-draw triangles yet.**
+**Guest programs can open a window, clear and copy to it with the GPU, and play sound. They
+receive keyboard, mouse and controller input. They cannot draw triangles yet.**
 
 - Direct3D 12: devices, direct/compute/copy queues, command lists, buffers and 2D textures, clears,
   copies, barriers, fences, descriptor heaps and root signatures. `CreateGraphicsPipelineState`
@@ -26,9 +26,12 @@ draw triangles yet.**
 - DXGI: factories, the adapter, and flip-model swap chains for a window, shown in the viewport.
   Presents always wait for vsync. Only one swap chain can be on screen, and exclusive fullscreen,
   HDR and frame latency waitable objects are not implemented.
-- Windows: classes, window procedures and the message loop. Windows have no frame and get no
-  keyboard or mouse input. Win32 events are not implemented, so wait for a fence with
-  `SetEventOnCompletion(value, nullptr)`.
+- Windows: classes, window procedures and the message loop. Windows have no frame. The viewport
+  sends them keyboard and mouse messages, including typed characters, double-clicks and the wheel.
+  Key positions map as on a US keyboard. `GetAsyncKeyState`, `GetCursorPos`, `SetCapture`, raw
+  input and cursor shapes are not implemented.
+- Events: `CreateEvent`, `SetEvent`, `ResetEvent`, waiting for one or several, and fences that set
+  them. There are no other objects to wait for. A wait that could never end stops with a report.
 - XAudio2: PCM source voices (8 to 32-bit and float, mono or stereo) with loops, volume and
   frequency ratio. Voice callbacks, submix voices, effects and compressed formats are not
   implemented.
@@ -76,8 +79,9 @@ build/macx-run build/xaudio2_tone.exe
 ```
 
 `macx-run` gives guests the GPU and the audio output on macOS only. It has no window, so load
-`dxgi_window.exe` in MacX.app to see it. `--trace` logs every instruction and `--max-instructions N` bounds the run. In the app, use
-File → Load Homebrew PE32+ (.exe).
+`dxgi_window.exe` in MacX.app to see it, and `window_input.exe` there to send it input: click the
+viewport, press keys and read the console. `--trace` logs every instruction and
+`--max-instructions N` bounds the run. In the app, use File → Load Homebrew PE32+ (.exe).
 
 ## Shader binding convention
 

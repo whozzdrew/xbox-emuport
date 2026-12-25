@@ -41,8 +41,8 @@ jobs:
         run: build/macx-run --verbose samples-out/d3d12_clear.exe
       - name: Guest swap chain, headless
         run: build/macx-run samples-out/dxgi_window.exe
-      - name: Guest swap chain in the app's viewport
-        run: build/test_app_bridge samples-out/dxgi_window.exe
+      - name: Guest swap chain and input in the app's viewport
+        run: build/test_app_bridge samples-out/dxgi_window.exe samples-out/window_input.exe
       - name: Guest XAudio2 on the default output
         run: |
           code=0

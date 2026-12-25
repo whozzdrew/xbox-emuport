@@ -7,7 +7,9 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <deque>
 #include <limits>
 #include <map>
@@ -37,11 +39,35 @@ constexpr uint32_t kShowWindow = 0x18;
 constexpr uint32_t kActivateApp = 0x1C;
 constexpr uint32_t kNcCreate = 0x81;
 constexpr uint32_t kNcDestroy = 0x82;
+constexpr uint32_t kKeyDown = 0x100;
+constexpr uint32_t kKeyUp = 0x101;
+constexpr uint32_t kChar = 0x102;
+constexpr uint32_t kSysKeyDown = 0x104;
+constexpr uint32_t kSysKeyUp = 0x105;
+constexpr uint32_t kSysChar = 0x106;
 constexpr uint32_t kSysCommand = 0x112;
+constexpr uint32_t kMouseMove = 0x200;
+constexpr uint32_t kLeftButtonDown = 0x201; // Then up and double-click, then the next button
+constexpr uint32_t kXButtonDown = 0x20B;
+constexpr uint32_t kMouseWheel = 0x20A;
+constexpr uint32_t kMouseHWheel = 0x20E;
 } // namespace wm
 
 constexpr uint32_t kStyleVisible = 0x1000'0000;
 constexpr uint32_t kStyleChild = 0x4000'0000;
+constexpr uint32_t kClassDoubleClicks = 0x8; // CS_DBLCLKS
+constexpr uint64_t kSysCommandClose = 0xF060; // SC_CLOSE
+
+namespace vk { // Virtual keys
+constexpr uint8_t kShift = 0x10;
+constexpr uint8_t kControl = 0x11;
+constexpr uint8_t kAlt = 0x12;
+constexpr uint8_t kF4 = 0x73;
+constexpr uint8_t kF10 = 0x79;
+constexpr uint8_t kLeftShift = 0xA0; // Then right Shift, left and right Control and Alt
+constexpr uint8_t kRightAlt = 0xA5;
+} // namespace vk
+
 constexpr int32_t kUseDefault = std::numeric_limits<int32_t>::min();
 
 // Structures as x64 guests lay them out.
@@ -95,6 +121,34 @@ uint64_t pack(int32_t low, int32_t high) { // MAKELPARAM
            static_cast<uint32_t>(static_cast<uint16_t>(high)) << 16;
 }
 
+struct InputMessage {
+    GuestMessage message;
+    uint8_t key = 0;        // For key messages: like wParam, but tells left and right apart.
+    char16_t character = 0; // What a key press types.
+};
+
+// Which keys are down, and which toggles, such as Caps Lock, are on.
+class KeyStates {
+public:
+    void press(uint8_t key) {
+        toggled_[key] = toggled_[key] != !down_[key]; // Repeats do not toggle.
+        down_[key] = true;
+    }
+    void release(uint8_t key) { down_[key] = false; }
+    bool down(uint8_t key) const {
+        if (key >= vk::kShift && key <= vk::kAlt) {
+            const size_t left = vk::kLeftShift + static_cast<size_t>(key - vk::kShift) * 2;
+            return down_[left] || down_[left + 1];
+        }
+        return down_[key];
+    }
+    bool toggled(uint8_t key) const { return toggled_[key]; }
+
+private:
+    std::array<bool, 256> down_{};
+    std::array<bool, 256> toggled_{};
+};
+
 void require(bool supported, const char* feature) {
     if (!supported) {
         throw UnimplementedSyscallException(feature);
@@ -103,7 +157,8 @@ void require(bool supported, const char* feature) {
 
 class User32 final : public WindowManager, public std::enable_shared_from_this<User32> {
 public:
-    explicit User32(GuestProcess& process) : process_(process), memory_(process.memory()) {}
+    User32(GuestProcess& process, std::shared_ptr<InputQueue> input)
+        : process_(process), memory_(process.memory()), hostInput_(std::move(input)) {}
 
     Window* find(uint64_t handle) override {
         const auto it = windows_.find(handle);
@@ -193,7 +248,8 @@ private:
             return fail(call, kErrorClassAlreadyExists);
         }
         const auto atom = static_cast<uint16_t>(0xC000 + atoms_.size());
-        classes_[key] = {desc.procedure, desc.instance};
+        const uint32_t style = extended ? desc.paddingOrStyle : desc.styleOrSize;
+        classes_[key] = {desc.procedure, desc.instance, (style & kClassDoubleClicks) != 0};
         atoms_[atom] = key;
         call.setReturn(atom);
     }
@@ -218,6 +274,7 @@ private:
         Window window;
         window.handle = nextHandle_;
         window.procedure = found->second.procedure;
+        window.doubleClicks = found->second.doubleClicks;
         window.instance = call.arg(10);
         window.extendedStyle = call.arg32(0);
         window.style = call.arg32(3) & ~kStyleVisible;
@@ -286,6 +343,8 @@ private:
              [self = shared_from_this(), handle, done = std::move(done)](HleCall& last) {
                  self->windows_.erase(handle);
                  std::erase_if(self->queue_, [&](const auto& m) { return m.window == handle; });
+                 std::erase_if(self->input_,
+                               [&](const auto& m) { return m.message.window == handle; });
                  done(last);
              });
     }
@@ -317,6 +376,7 @@ private:
         }
         window.visible = true;
         window.shown = true;
+        window.showOrder = ++shows_;
         window.needsPaint = true;
         send(call, handle, std::move(messages), std::move(done));
     }
@@ -412,23 +472,205 @@ private:
                 destroy(call, window->handle, [](HleCall& last) { last.setReturn(0); });
             }
             return;
+        case wm::kSysKeyDown: // Alt-F4 closes. There is no menu for Alt and F10 to open.
+            if (call.arg(2) == vk::kF4 && (call.arg(3) & kAltHeld) != 0) {
+                sendTo(call, window->handle, {wm::kSysCommand, kSysCommandClose, 0});
+            }
+            return;
+        case wm::kSysCommand:
+            require((call.arg(2) & 0xFFF0) == kSysCommandClose, "this system command");
+            sendTo(call, window->handle, {wm::kClose, 0, 0});
+            return;
         case wm::kSetText:
         case wm::kGetText:
         case wm::kGetTextLength:
-        case wm::kSysCommand:
             throw UnimplementedSyscallException(strf("default handling of message 0x%x", message));
         default:
-            return; // Nothing to do for the other messages that this file sends.
+            return; // Nothing to do for the other messages that this file sends or posts.
         }
     }
 
-    GuestMessage stamp(uint64_t window, const Message& m) const {
-        const auto now = std::chrono::steady_clock::now().time_since_epoch();
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+    static GuestMessage stamp(uint64_t window, const Message& m,
+                              std::chrono::steady_clock::time_point time =
+                                  std::chrono::steady_clock::now()) {
+        const auto since = time.time_since_epoch();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(since).count();
         return {window, m.message, 0, m.wParam, m.lParam, static_cast<uint32_t>(ms), 0, 0, 0};
     }
 
-    // The next message for GetMessage and PeekMessage: posted ones, then WM_QUIT, then WM_PAINT.
+    // --- Input
+
+    static constexpr uint64_t kAltHeld = 1u << 29; // In the lParam of key messages
+
+    Window* inputTarget() {
+        Window* best = nullptr;
+        for (auto& [handle, window] : windows_) {
+            const auto rank = [](const Window& w) {
+                return std::pair(w.hasSwapChain, w.showOrder);
+            };
+            if (window.visible && (best == nullptr || rank(window) > rank(*best))) {
+                best = &window;
+            }
+        }
+        return best;
+    }
+
+    // Turns input that has arrived from the host into messages.
+    void receiveInput() {
+        constexpr size_t kEnough = 1024; // The host's queue holds the rest, up to its own limit.
+        while (hostInput_ && input_.size() < kEnough) {
+            const std::optional<InputEvent> event = hostInput_->take();
+            if (!event) {
+                return;
+            }
+            const bool isKey = event->kind == InputEvent::Kind::KeyDown ||
+                               event->kind == InputEvent::Kind::KeyUp;
+            InputMessage message = isKey ? keyMessage(*event) : mouseMessage(*event);
+            if (message.message.window == 0) {
+                continue; // No window to receive it.
+            }
+            if (message.message.message == wm::kMouseMove && !input_.empty() &&
+                input_.back().message.message == wm::kMouseMove) {
+                input_.pop_back(); // Only the latest position matters.
+            }
+            input_.push_back(message);
+        }
+    }
+
+    InputMessage stampInput(const InputEvent& event, const Message& m) {
+        const Window* window = inputTarget();
+        InputMessage out{stamp(window != nullptr ? window->handle : 0, m, event.time)};
+        out.message.x = pointerX_;
+        out.message.y = pointerY_;
+        return out;
+    }
+
+    InputMessage keyMessage(const InputEvent& event) {
+        const uint8_t key = event.key.virtualKey;
+        const bool down = event.kind == InputEvent::Kind::KeyDown;
+        const bool wasDown = arrivedKeys_.down(key);
+        const bool altBefore = arrivedKeys_.down(vk::kAlt);
+        down ? arrivedKeys_.press(key) : arrivedKeys_.release(key);
+        const bool alt = arrivedKeys_.down(vk::kAlt);
+
+        // Pressing and releasing Alt itself count too.
+        const bool system =
+            ((alt || altBefore) && !arrivedKeys_.down(vk::kControl)) || key == vk::kF10;
+        const bool sided = key >= vk::kLeftShift && key <= vk::kRightAlt;
+        const uint64_t general =
+            sided ? uint64_t{vk::kShift} + (key - vk::kLeftShift) / 2 : uint64_t{key};
+        const uint64_t details = 1 | uint64_t{event.key.scanCode} << 16 |
+                                 (event.key.extended ? 1u << 24 : 0) | (alt ? kAltHeld : 0) |
+                                 (wasDown ? 1u << 30 : 0) | (down ? 0 : 1u << 31);
+        const uint32_t kind = down ? (system ? wm::kSysKeyDown : wm::kKeyDown)
+                                   : (system ? wm::kSysKeyUp : wm::kKeyUp);
+        InputMessage out = stampInput(event, {kind, general, details});
+        out.key = key;
+        out.character = event.character;
+        return out;
+    }
+
+    InputMessage mouseMessage(const InputEvent& event) {
+        const Window* window = inputTarget();
+        if (window == nullptr) {
+            return {};
+        }
+        const auto pixel = [](double fraction, int32_t size) {
+            const double value = std::floor(fraction * size);
+            return static_cast<int32_t>(std::clamp(value, -32768.0, 32767.0));
+        };
+        const int32_t x = pixel(event.position.x, window->width);
+        const int32_t y = pixel(event.position.y, window->height);
+        pointerX_ = window->x + x;
+        pointerY_ = window->y + y;
+
+        const auto button = static_cast<uint32_t>(event.button);
+        // MK_*: left, right, Shift, Control, middle, X1, X2
+        static constexpr uint32_t kButtonFlags[] = {0x01, 0x02, 0x10, 0x20, 0x40};
+        if (event.kind == InputEvent::Kind::ButtonDown) {
+            buttonsDown_ |= kButtonFlags[button];
+        } else if (event.kind == InputEvent::Kind::ButtonUp) {
+            buttonsDown_ &= ~kButtonFlags[button];
+        }
+        const uint64_t flags = buttonsDown_ | (arrivedKeys_.down(vk::kShift) ? 0x04u : 0) |
+                               (arrivedKeys_.down(vk::kControl) ? 0x08u : 0);
+        const uint64_t highWord = static_cast<uint64_t>(static_cast<uint16_t>(event.wheelDelta))
+                                  << 16;
+        switch (event.kind) {
+        case InputEvent::Kind::Wheel: // These two report the position on the screen.
+            return stampInput(event, {wm::kMouseWheel, flags | highWord,
+                                      pack(pointerX_, pointerY_)});
+        case InputEvent::Kind::HorizontalWheel:
+            return stampInput(event, {wm::kMouseHWheel, flags | highWord,
+                                      pack(pointerX_, pointerY_)});
+        case InputEvent::Kind::MouseMove:
+            return stampInput(event, {wm::kMouseMove, flags, pack(x, y)});
+        default:
+            break;
+        }
+        const bool extra = event.button >= MouseButton::X1;
+        uint32_t message = extra ? wm::kXButtonDown : wm::kLeftButtonDown + button * 3;
+        if (event.kind == InputEvent::Kind::ButtonUp) {
+            message += 1;
+        } else if (isDoubleClick(event, *window, x, y)) {
+            message += 2;
+        }
+        const uint64_t which = extra ? uint64_t{button - 2} << 16 : 0; // XBUTTON1 or XBUTTON2
+        return stampInput(event, {message, flags | which, pack(x, y)});
+    }
+
+    bool isDoubleClick(const InputEvent& event, const Window& window, int32_t x, int32_t y) {
+        constexpr std::chrono::milliseconds kLongest{500}; // The defaults of Windows
+        constexpr int32_t kFarthest = 2;
+        const Click click{window.handle, event.button, x, y, event.time};
+        const bool second = window.doubleClicks && lastClick_ &&
+                            lastClick_->window == click.window &&
+                            lastClick_->button == click.button &&
+                            click.time - lastClick_->time <= kLongest &&
+                            std::abs(x - lastClick_->x) <= kFarthest &&
+                            std::abs(y - lastClick_->y) <= kFarthest;
+        lastClick_ = second ? std::nullopt : std::optional(click); // A third click starts over.
+        return second;
+    }
+
+    // Called as the guest takes a message, which is when GetKeyState changes.
+    void taken(const InputMessage& input) {
+        if (input.key == 0) {
+            return;
+        }
+        const uint32_t message = input.message.message;
+        const bool down = message == wm::kKeyDown || message == wm::kSysKeyDown;
+        down ? takenKeys_.press(input.key) : takenKeys_.release(input.key);
+        lastKey_ = input;
+    }
+
+    void getKeyState(HleCall& call) {
+        const auto key = static_cast<uint8_t>(call.arg(0));
+        constexpr uint8_t kLastMouseButton = 6; // VK_LBUTTON to VK_XBUTTON2
+        require(key > kLastMouseButton, "GetKeyState of a mouse button");
+        call.setReturn((takenKeys_.down(key) ? 0xFFFF'FF80 : 0) |
+                       (takenKeys_.toggled(key) ? 1 : 0));
+    }
+
+    // Posts what the key types, if the message is the key press that the guest took last.
+    void translateMessage(HleCall& call) {
+        const auto message = memory_.read<GuestMessage>(call.arg(0));
+        const bool press = message.message == wm::kKeyDown || message.message == wm::kSysKeyDown;
+        const bool release = message.message == wm::kKeyUp || message.message == wm::kSysKeyUp;
+        if (press && lastKey_ && lastKey_->character != 0 &&
+            lastKey_->message.message == message.message &&
+            lastKey_->message.wParam == message.wParam) {
+            const uint32_t kind = message.message == wm::kKeyDown ? wm::kChar : wm::kSysChar;
+            GuestMessage character = message;
+            character.message = kind;
+            character.wParam = lastKey_->character;
+            queue_.push_front(character);
+            lastKey_.reset(); // Once
+        }
+        call.setReturn(press || release ? 1 : 0);
+    }
+
+    // The next message for GetMessage and PeekMessage: posted ones, WM_QUIT, input, then WM_PAINT.
     // (out, window, first, last, ...)
     std::optional<GuestMessage> next(HleCall& call, bool remove) {
         const uint64_t only = call.arg(1);
@@ -454,6 +696,17 @@ private:
             }
             return quit;
         }
+        receiveInput();
+        for (auto it = input_.begin(); it != input_.end(); ++it) {
+            const GuestMessage found = it->message;
+            if ((only == 0 || found.window == only) && wanted(found.message)) {
+                if (remove) {
+                    taken(*it);
+                    input_.erase(it);
+                }
+                return found;
+            }
+        }
         for (const auto& [handle, window] : windows_) {
             // Stays due until the guest paints, whether or not it is removed.
             if (window.needsPaint && (only == 0 || handle == only) && wanted(wm::kPaint)) {
@@ -464,9 +717,15 @@ private:
     }
 
     void getMessage(HleCall& call) {
+        const uint64_t epoch = process_.wakeup()->epoch(); // Before looking for input.
         const auto message = next(call, true);
-        // The one guest thread is here, and the host sends no input, so nothing can arrive.
-        require(message.has_value(), "waiting for a message when nothing can send one");
+        if (!message) {
+            // The one guest thread is here, so only the host can send something.
+            require(hostInput_ != nullptr && inputTarget() != nullptr,
+                    "waiting for a message when nothing can send one");
+            process_.block(call, epoch, std::nullopt);
+            return;
+        }
         memory_.write(call.arg(0), *message);
         call.setReturn(message->message != wm::kQuit ? 1 : 0);
     }
@@ -562,16 +821,36 @@ private:
     struct WindowClass {
         GuestAddr procedure;
         GuestAddr instance;
+        bool doubleClicks;
+    };
+    struct Click {
+        uint64_t window;
+        MouseButton button;
+        int32_t x, y;
+        std::chrono::steady_clock::time_point time;
     };
 
     GuestProcess& process_;
     GuestMemory& memory_;
+    const std::shared_ptr<InputQueue> hostInput_; // May be null.
     std::map<std::string, WindowClass> classes_; // By lower-case name
     std::map<uint16_t, std::string> atoms_;
     std::map<uint64_t, Window> windows_;
     uint64_t nextHandle_ = 0x1'0004;
     std::deque<GuestMessage> queue_;
     std::optional<uint32_t> quitCode_; // From PostQuitMessage
+    uint64_t shows_ = 0;
+
+    // As of the input received from the host, which becomes messages:
+    KeyStates arrivedKeys_;
+    uint32_t buttonsDown_ = 0; // MK_*
+    int32_t pointerX_ = 0;     // On the screen
+    int32_t pointerY_ = 0;
+    std::optional<Click> lastClick_;
+    std::deque<InputMessage> input_;
+    // As of the messages that the guest has taken:
+    KeyStates takenKeys_;
+    std::optional<InputMessage> lastKey_;
 };
 
 void User32::registerFunctions() {
@@ -617,7 +896,8 @@ void User32::registerFunctions() {
     method("ValidateRect", &User32::validateRect);
     method("BeginPaint", &User32::beginPaint);
     add("EndPaint", [](HleCall& call) { call.setReturn(1); });
-    add("TranslateMessage", [](HleCall& call) { call.setReturn(0); }); // There are no key messages.
+    method("TranslateMessage", &User32::translateMessage);
+    method("GetKeyState", &User32::getKeyState);
     add("PostQuitMessage", [self](HleCall& call) { self->quitCode_ = call.arg32(0); });
     add("IsWindow",
         [self](HleCall& call) { call.setReturn(self->find(call.arg(0)) != nullptr ? 1 : 0); });
@@ -637,8 +917,12 @@ void User32::registerFunctions() {
 
 } // namespace
 
-std::shared_ptr<WindowManager> registerUser32(GuestProcess& process) {
-    const auto user32 = std::make_shared<User32>(process);
+std::shared_ptr<WindowManager> registerUser32(GuestProcess& process,
+                                              std::shared_ptr<InputQueue> input) {
+    if (input) {
+        input->attach(process.wakeup());
+    }
+    const auto user32 = std::make_shared<User32>(process, std::move(input));
     user32->registerFunctions();
     return user32;
 }

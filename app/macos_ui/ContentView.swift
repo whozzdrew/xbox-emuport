@@ -11,7 +11,8 @@ struct ContentView: View {
         VStack(spacing: 0) {
             VSplitView {
                 HSplitView {
-                    ViewportView(model: model)
+                    ViewportView(emulator: model.emulator,
+                                 isGuestPresenting: model.isGuestPresenting)
                         .overlay { viewportMessage }
                         .frame(minWidth: 320, maxWidth: .infinity, minHeight: 180,
                                maxHeight: .infinity)
@@ -54,6 +55,7 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.black) // Covers the last frame of a program that ended.
+                .allowsHitTesting(false) // Windows without a swap chain take clicks too.
         }
     }
 

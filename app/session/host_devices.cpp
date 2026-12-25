@@ -22,8 +22,8 @@ std::shared_ptr<gpu::Device> openMetalDevice() {
 }
 
 void addHostDevices(os::GuestProcess& process, std::shared_ptr<gpu::Device> device,
-                    gpu::SurfaceProvider openSurface) {
-    const auto windows = os::registerUser32(process);
+                    gpu::SurfaceProvider openSurface, std::shared_ptr<os::InputQueue> input) {
+    const auto windows = os::registerUser32(process, std::move(input));
     if (device) {
         const auto d3d12 = gpu::registerD3D12(process, device, gpu::makeShaderTranslator());
         gpu::registerDxgi(process, device, d3d12, windows, std::move(openSurface));

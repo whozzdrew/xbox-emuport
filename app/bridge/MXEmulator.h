@@ -77,6 +77,19 @@ NS_SWIFT_SENDABLE
 
 - (NSArray<MXLogEntry*>*)drainLog;
 
+// Keyboard and mouse input for the guest's window. Presses, moves and scrolling only count while
+// the guest runs; releases always do. MXViewportView calls these.
+//
+// Key codes are NSEvent's. Positions go from 0 to 1 across the viewport, from its top left.
+- (BOOL)pressKey:(unsigned short)keyCode characters:(nullable NSString*)characters; // NO: ignored
+- (void)releaseKey:(unsigned short)keyCode;
+- (void)changeModifierKey:(unsigned short)keyCode flags:(NSUInteger)modifierFlags;
+- (void)moveMouseTo:(CGPoint)position;
+- (void)pressMouseButton:(NSInteger)button at:(CGPoint)position; // Left, right, middle, 4th, 5th
+- (void)releaseMouseButton:(NSInteger)button at:(CGPoint)position;
+- (void)scrollBy:(CGVector)lines at:(CGPoint)position; // In AppKit's directions
+- (void)releaseAllInput;
+
 // Host-side self-tests of the graphics and audio paths. They do not involve the guest, and the
 // graphics test stops when the guest needs the viewport.
 @property(nonatomic, readonly, getter=isRenderingTestScene) BOOL renderingTestScene;

@@ -162,7 +162,7 @@ EmulatorSession::Snapshot EmulatorSession::execute(uint64_t maxInstructions, Sna
         log(LogChannel::Cpu, level, next.status);
     };
     try {
-        const cpu::StopInfo stop = process_->run(maxInstructions);
+        const cpu::StopInfo stop = process_->runSlice(maxInstructions);
         next.instructions += stop.instructions;
         next.cpu = process_->state();
         next.exitCode = process_->exitCode();
@@ -172,7 +172,8 @@ EmulatorSession::Snapshot EmulatorSession::execute(uint64_t maxInstructions, Sna
         } else if (stop.reason == cpu::StopReason::Breakpoint) {
             next.state = State::Paused;
             next.status = name + strf(": breakpoint at 0x%" PRIx64, stop.rip);
-        } else if (stop.reason != cpu::StopReason::InstructionLimit) {
+        } else if (stop.reason != cpu::StopReason::InstructionLimit &&
+                   stop.reason != cpu::StopReason::Blocked) {
             finish(LogLevel::Error, strf("%s at 0x%" PRIx64 " %s", cpu::toString(stop.reason),
                                          stop.rip, stop.detail.c_str()));
         }

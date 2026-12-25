@@ -170,6 +170,27 @@ void GuestProcess::createEnvironment(const std::string& commandLine) {
              stackLimit, stackBase));
 }
 
+cpu::StopInfo GuestProcess::run(uint64_t maxInstructions) {
+    uint64_t executed = 0;
+    for (;;) {
+        cpu::StopInfo stop = runSlice(maxInstructions - executed);
+        executed += stop.instructions;
+        if (stop.reason != cpu::StopReason::Blocked) {
+            stop.instructions = executed;
+            return stop;
+        }
+    }
+}
+
+void GuestProcess::block(HleCall& call, uint64_t epoch,
+                         std::optional<std::chrono::steady_clock::time_point> deadline) {
+    // Short enough for the debugger's pause to feel immediate.
+    constexpr std::chrono::milliseconds kLongest{10};
+    const auto soon = std::chrono::steady_clock::now() + kLongest;
+    wakeup_->wait(epoch, deadline ? std::min(*deadline, soon) : soon);
+    call.retryLater();
+}
+
 void GuestProcess::setLastError(uint32_t error) {
     memory_.write<uint32_t>(teb_ + teb::kLastError, error);
 }

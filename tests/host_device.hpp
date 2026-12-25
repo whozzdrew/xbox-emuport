@@ -1,15 +1,23 @@
 // A device for tests that needs no GPU. Clears, copies, barriers and fences really happen, on host
-// memory and synchronously. Draws are validated and recorded, but not rasterized.
+// memory and synchronously, except for signals if signalDelay is set. Draws are validated and
+// recorded, but not rasterized.
 #pragma once
 
 #include "gpu_dx12_metal/command_list.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace macx::test {
@@ -64,18 +72,69 @@ class HostDescriptorHeap final : public gpu::DescriptorHeap {
 
 class HostFence final : public gpu::Fence {
 public:
-    explicit HostFence(uint64_t value) : value_(value) {}
-    uint64_t completedValue() const override { return value_; }
-    bool wait(uint64_t value, uint64_t) override { return value_ >= value; }
-    void signal(uint64_t value) override { value_ = value; }
+    explicit HostFence(uint64_t value) : state_(std::make_shared<State>()) {
+        state_->value = value;
+    }
+    uint64_t completedValue() const override {
+        const std::lock_guard lock(state_->mutex);
+        return state_->value;
+    }
+    bool wait(uint64_t value, uint64_t timeoutMs) override {
+        std::unique_lock lock(state_->mutex);
+        // Bounded, so that a wait for a signal that never comes fails its test.
+        const std::chrono::milliseconds timeout(std::min<uint64_t>(timeoutMs, 10'000));
+        return state_->changed.wait_for(lock, timeout, [&] { return state_->value >= value; });
+    }
+    void signal(uint64_t value) override { signaller()(value); }
+    void onCompletion(uint64_t value, std::function<void()> callback) override {
+        {
+            const std::lock_guard lock(state_->mutex);
+            if (state_->value < value) {
+                state_->callbacks.emplace(value, std::move(callback));
+                return;
+            }
+        }
+        callback();
+    }
+    // Signals the fence, even after its release by the guest.
+    std::function<void(uint64_t)> signaller() const {
+        return [state = state_](uint64_t value) {
+            std::vector<std::function<void()>> due;
+            {
+                const std::lock_guard lock(state->mutex);
+                state->value = value;
+                const auto end = state->callbacks.upper_bound(value);
+                for (auto it = state->callbacks.begin(); it != end; ++it) {
+                    due.push_back(std::move(it->second));
+                }
+                state->callbacks.erase(state->callbacks.begin(), end);
+            }
+            state->changed.notify_all();
+            for (const auto& callback : due) {
+                callback();
+            }
+        };
+    }
 
 private:
-    uint64_t value_;
+    struct State {
+        std::mutex mutex;
+        std::condition_variable changed;
+        uint64_t value = 0;
+        std::multimap<uint64_t, std::function<void()>> callbacks;
+    };
+    std::shared_ptr<State> state_;
 };
 
 class HostQueue final : public gpu::CommandQueue {
 public:
-    explicit HostQueue(std::vector<gpu::DrawCall>& draws) : draws_(draws) {}
+    HostQueue(std::vector<gpu::DrawCall>& draws, std::chrono::milliseconds signalDelay)
+        : draws_(draws), signalDelay_(signalDelay) {}
+    ~HostQueue() override {
+        if (signalling_.joinable()) {
+            signalling_.join();
+        }
+    }
 
     using CommandQueue::execute;
     void execute(std::span<gpu::CommandList* const> lists) override {
@@ -85,7 +144,21 @@ public:
             }
         }
     }
-    void signal(gpu::Fence& fence, uint64_t value) override { fence.signal(value); }
+    void signal(gpu::Fence& fence, uint64_t value) override {
+        if (signalDelay_.count() == 0) {
+            fence.signal(value);
+            return;
+        }
+        // In order: each signal waits for the one before.
+        signalling_ = std::thread([previous = std::move(signalling_), delay = signalDelay_, value,
+                                   signal = static_cast<HostFence&>(fence).signaller()]() mutable {
+            if (previous.joinable()) {
+                previous.join();
+            }
+            std::this_thread::sleep_for(delay);
+            signal(value);
+        });
+    }
     void wait(gpu::Fence& fence, uint64_t value) override {
         if (fence.completedValue() < value) {
             throw gpu::GpuError("this synchronous queue would wait forever");
@@ -147,6 +220,8 @@ private:
     }
 
     std::vector<gpu::DrawCall>& draws_;
+    const std::chrono::milliseconds signalDelay_;
+    std::thread signalling_;
 };
 
 // What a window shows: the last buffer presented, not scaled.
@@ -187,6 +262,8 @@ public:
     static constexpr gpu::AdapterInfo kAdapter{0x1'2345'6789, 8ull << 30};
     const std::shared_ptr<HostScreen> screen = std::make_shared<HostScreen>();
     std::vector<gpu::DrawCall> draws; // Every draw executed so far.
+    // If not zero, queues created from now on signal fences from another thread, this much later.
+    std::chrono::milliseconds signalDelay{0};
 
     std::string name() const override { return "test device"; }
     gpu::AdapterInfo adapter() const override { return kAdapter; }
@@ -208,7 +285,7 @@ public:
         return std::make_unique<HostFence>(value);
     }
     std::unique_ptr<gpu::CommandQueue> createCommandQueue() override {
-        return std::make_unique<HostQueue>(draws);
+        return std::make_unique<HostQueue>(draws, signalDelay);
     }
     std::unique_ptr<gpu::SwapChain> createSwapChain(gpu::CommandQueue&, void*,
                                                     const gpu::SwapChainDesc& desc) override {

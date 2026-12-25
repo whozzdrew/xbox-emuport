@@ -3,6 +3,7 @@
 
 #include "gpu_dx12_metal/d3d12_types.hpp"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -151,6 +152,9 @@ public:
     // Returns false on timeout.
     virtual bool wait(uint64_t value, uint64_t timeoutMs) = 0;
     virtual void signal(uint64_t value) = 0; // From the CPU.
+    // Calls `callback` once, on any thread and possibly before this returns, when the fence has
+    // reached `value`.
+    virtual void onCompletion(uint64_t value, std::function<void()> callback) = 0;
 };
 
 class CommandQueue {

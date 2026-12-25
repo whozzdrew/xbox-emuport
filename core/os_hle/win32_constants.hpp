@@ -9,6 +9,7 @@ inline constexpr uint32_t kErrorSuccess = 0;
 inline constexpr uint32_t kErrorInvalidHandle = 6;
 inline constexpr uint32_t kErrorNotEnoughMemory = 8;
 inline constexpr uint32_t kErrorInvalidParameter = 87;
+inline constexpr uint32_t kErrorAlreadyExists = 183;
 inline constexpr uint32_t kErrorInvalidAddress = 487;
 inline constexpr uint32_t kErrorInvalidWindowHandle = 1400;
 inline constexpr uint32_t kErrorCannotFindWindowClass = 1407;

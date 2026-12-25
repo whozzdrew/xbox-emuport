@@ -135,9 +135,10 @@ private:
         }
         try {
             if (state.rip - hostCallBase_ < hostCallSize_) [[unlikely]] {
-                if (callHandler(hostCall_, state) == HookAction::Stop) {
-                    stop.reason = StopReason::HookStopped;
-                }
+                const HookAction action = callHandler(hostCall_, state);
+                stop.reason = action == HookAction::Stop    ? StopReason::HookStopped
+                              : action == HookAction::Block ? StopReason::Blocked
+                                                            : StopReason::None;
                 return stop;
             }
             const DecodedInst* inst = fetch(state.rip, stop);

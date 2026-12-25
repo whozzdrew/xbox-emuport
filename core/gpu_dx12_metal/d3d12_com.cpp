@@ -109,6 +109,27 @@ struct HeapObject final : NamedObject {
 struct FenceObject final : NamedObject {
     std::shared_ptr<Fence> fence;
     uint64_t highestSignal = 0; // Of all signals requested so far, on any queue or the CPU.
+    struct Waiter {
+        uint64_t value;
+        std::shared_ptr<os::Event> event;
+    };
+    std::vector<Waiter> waiters; // For values beyond highestSignal.
+
+    void setWhenCompleted(const Waiter& waiter) {
+        waiter.event->expect();
+        fence->onCompletion(waiter.value, [event = waiter.event] { event->fulfil(); });
+    }
+    // Call once a signal has been requested.
+    void signalRequested(uint64_t value) {
+        highestSignal = std::max(highestSignal, value);
+        std::erase_if(waiters, [this](const Waiter& waiter) {
+            const bool due = waiter.value <= highestSignal;
+            if (due) {
+                setWhenCompleted(waiter);
+            }
+            return due;
+        });
+    }
 };
 struct RootSignatureObject final : NamedObject {
     RootSignaturePtr rootSignature;
@@ -968,7 +989,7 @@ private:
         auto& queue = com_.self<QueueObject>(call);
         auto& fence = com_.get<FenceObject>(call.arg(1));
         queue.queue->signal(*fence.fence, call.arg(2));
-        fence.highestSignal = std::max(fence.highestSignal, call.arg(2));
+        fence.signalRequested(call.arg(2));
         return hresult::kOk;
     }
 
@@ -1011,7 +1032,19 @@ private:
     uint32_t setEventOnCompletion(HleCall& call) { // (value, event)
         constexpr uint64_t kGpuHangMs = 30'000;
         auto& fence = com_.self<FenceObject>(call);
-        require(call.arg(2) == 0, "signalling an event from a fence");
+        if (call.arg(2) != 0) {
+            const FenceObject::Waiter waiter{call.arg(1),
+                                             com_.process().events().find(call.arg(2))};
+            if (!waiter.event) {
+                throw GpuError("not an event handle");
+            }
+            if (waiter.value <= fence.highestSignal) {
+                fence.setWhenCompleted(waiter);
+            } else {
+                fence.waiters.push_back(waiter); // Until something asks for that signal.
+            }
+            return hresult::kOk;
+        }
         // Without an event the call blocks. There is one guest thread, so a value nobody has asked
         // for yet can never arrive.
         if (call.arg(1) > fence.highestSignal) {
@@ -1027,7 +1060,7 @@ private:
     uint32_t fenceSignal(HleCall& call) { // (value)
         auto& fence = com_.self<FenceObject>(call);
         fence.fence->signal(call.arg(1));
-        fence.highestSignal = std::max(fence.highestSignal, call.arg(1));
+        fence.signalRequested(call.arg(1));
         return hresult::kOk;
     }
 

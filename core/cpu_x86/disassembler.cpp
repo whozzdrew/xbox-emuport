@@ -170,6 +170,7 @@ const char* toString(StopReason reason) {
     case StopReason::InstructionLimit: return "instruction limit reached";
     case StopReason::StopRequested: return "stop requested";
     case StopReason::HookStopped: return "stopped by handler";
+    case StopReason::Blocked: return "waiting in a host call";
     case StopReason::Breakpoint: return "breakpoint";
     case StopReason::SoftwareInterrupt: return "software interrupt";
     case StopReason::Syscall: return "syscall";

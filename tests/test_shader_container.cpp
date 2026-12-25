@@ -1,10 +1,12 @@
 // The DXBC/DXIL container parser and the shader translation boundary.
+#include "common/log.hpp"
 #include "gpu_dx12_metal/shader_translator.hpp"
 #include "tests/check.hpp"
 #include "tests/container_builder.hpp"
 
 #include <string>
 
+using namespace macx;
 using namespace macx::gpu;
 using namespace macx::test;
 
@@ -96,6 +98,15 @@ void testTranslationIsRefused() {
     };
     CHECK(translate(container({{"DXIL", dxilPart(0, 6, 0, 1)}}), ShaderStage::Pixel) ==
           "unimplemented GPU feature: translating a ps_6_0 shader (DXIL 1.0, 8 bytes of code)");
+    std::string logged;
+    setLogSink([&](LogChannel channel, LogLevel level, std::string_view text) {
+        CHECK(channel == LogChannel::Gpu && level == LogLevel::Error);
+        logged += text;
+    });
+    translate(container({{"SFI0", Bytes(8)}, {"DXIL", dxilPart(1, 6, 5, 3)}}), ShaderStage::Vertex);
+    setLogSink({});
+    CHECK(logged == "unsupported shader format: a vs_6_5 shader (DXIL 1.0, 8 bytes of code) for the "
+                    "vertex stage. Nothing translates it to Metal. Container parts: SFI0 DXIL");
     CHECK(translate(container({{"SHDR", words({0x10040, 3, 1})}}), ShaderStage::Vertex) ==
           "unimplemented GPU feature: translating a vs_4_0 shader (DXBC, 4 bytes of code)");
     CHECK(translate(container({{"DXIL", dxilPart(0, 6, 0, 1)}}), ShaderStage::Vertex) ==

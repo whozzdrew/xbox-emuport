@@ -19,6 +19,7 @@ enum class StopReason {
     InstructionLimit,         // The instruction budget was used up.
     StopRequested,            // requestStop() was called.
     HookStopped,              // A host-call or syscall handler asked to stop.
+    Blocked,                  // A host call is waiting. RIP is still there: run again to retry it.
     Breakpoint,               // INT3. RIP is past it, so running again resumes.
     SoftwareInterrupt,        // INT n. RIP is past it.
     Syscall,                  // SYSCALL with no handler installed. RIP is at the instruction.
@@ -39,7 +40,11 @@ struct StopInfo {
     std::string detail;
 };
 
-enum class HookAction { Continue, Stop };
+enum class HookAction {
+    Continue,
+    Stop,  // StopReason::HookStopped
+    Block, // StopReason::Blocked. For host calls only. The handler must leave the state alone.
+};
 
 // Called before each instruction executes, with the state it will execute against.
 using TraceHook = std::function<void(const CpuState&, const DecodedInst&)>;

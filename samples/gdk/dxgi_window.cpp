@@ -26,19 +26,30 @@ struct Renderer {
     ID3D12Resource* buffers[kBuffers];
     UINT64 finished[kBuffers]; // The fence value that ends each buffer's last use.
     UINT64 fenceValue;
+    HANDLE fenceEvent;
     UINT increment;
     UINT frame;
     UINT occluded;
 
     void create(HWND window);
     void createViews();
-    void waitFor(UINT64 value) { check(fence->SetEventOnCompletion(value, nullptr), "waiting"); }
+    void waitFor(UINT64 value);
     void resize();
     void render();
     void destroy();
 };
 
 Renderer renderer;
+
+void Renderer::waitFor(UINT64 value) {
+    if (fence->GetCompletedValue() < value) {
+        check(fence->SetEventOnCompletion(value, fenceEvent), "SetEventOnCompletion");
+        if (WaitForSingleObject(fenceEvent, INFINITE) != WAIT_OBJECT_0) {
+            print("WaitForSingleObject failed\r\n");
+            ExitProcess(1);
+        }
+    }
+}
 
 void Renderer::create(HWND window) {
     check(CreateDXGIFactory2(0, IID_IDXGIFactory4, reinterpret_cast<void**>(&factory)),
@@ -67,6 +78,7 @@ void Renderer::create(HWND window) {
     check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_ID3D12Fence,
                               reinterpret_cast<void**>(&fence)),
           "CreateFence");
+    fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     heapDesc.NumDescriptors = kBuffers;
@@ -156,6 +168,7 @@ void Renderer::destroy() {
     }
     swapChain->Release();
     heap->Release();
+    CloseHandle(fenceEvent);
     fence->Release();
     list->Release();
     for (ID3D12CommandAllocator* allocator : allocators) {

@@ -1,6 +1,6 @@
 // Runs the compiled samples in samples/gdk on the interpreter. They are built from the public
 // mingw-w64 headers, so they check vtable orders and structure layouts independently of this code.
-// Usage: test_samples d3d12_clear.exe xaudio2_tone.exe dxgi_window.exe
+// Usage: test_samples d3d12_clear.exe xaudio2_tone.exe dxgi_window.exe window_input.exe
 #include "common/log.hpp"
 #include "gpu_dx12_metal/d3d12_com.hpp"
 #include "gpu_dx12_metal/dxgi_com.hpp"
@@ -61,14 +61,15 @@ struct Outcome {
     test::HostScreen screen;
 };
 
-Outcome run(const char* path) {
+Outcome run(const char* path, std::shared_ptr<os::InputQueue> input = nullptr) {
     Outcome outcome;
     {
         os::GuestProcess process;
         process.setConsoleSink([&](std::string_view text) { outcome.output += text; });
         const auto device = std::make_shared<test::HostDevice>();
+        device->signalDelay = std::chrono::milliseconds(1); // So that waits really wait.
         const auto d3d12 = gpu::registerD3D12(process, device, gpu::makeShaderTranslator());
-        gpu::registerDxgi(process, device, d3d12, os::registerUser32(process),
+        gpu::registerDxgi(process, device, d3d12, os::registerUser32(process, input),
                           [](uint32_t, uint32_t) { return std::make_shared<int>(); });
         os::registerXAudio2(process, [&](uint32_t, uint32_t) {
             return std::make_unique<CapturingOutput>(outcome.audio);
@@ -88,8 +89,9 @@ Outcome run(const char* path) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::fprintf(stderr, "usage: test_samples d3d12_clear.exe xaudio2_tone.exe dxgi_window.exe\n");
+    if (argc != 5) {
+        std::fprintf(stderr, "usage: test_samples d3d12_clear.exe xaudio2_tone.exe dxgi_window.exe "
+                             "window_input.exe\n");
         return 2;
     }
     const Outcome clear = run(argv[1]);
@@ -104,6 +106,33 @@ int main(int argc, char** argv) {
     const std::vector<uint8_t>& pixels = window.screen.pixels;
     CHECK(pixels.size() == 320 * 180 * 4 && pixels[0] == 255 && pixels[1] == 0 &&
           pixels[2] == 255 && pixels.back() == 255);
+
+    // Input from another thread, after the guest has started to wait for it.
+    const auto input = std::make_shared<os::InputQueue>();
+    std::thread user;
+    const auto script = [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        input->buttonDown(os::MouseButton::Left, {0.5, 0.25});
+        input->mouseMove({0.75, 0.5});
+        input->buttonUp(os::MouseButton::Left, {0.75, 0.5});
+        input->wheel(-120, false, {0.75, 0.5});
+        input->keyDown({0xA0, 0x2A});
+        input->keyDown({'W', 0x11}, u'W');
+        input->keyUp({'W', 0x11});
+        input->releaseAll();
+        input->keyDown({0x1B, 0x01}, 0x1B);
+    };
+    user = std::thread(script);
+    const Outcome typed = run(argv[4], input);
+    user.join();
+    CHECK(typed.exitCode == 0u);
+    CHECK(typed.output == "ready: click the viewport and press keys, Escape to quit\r\n"
+                          "left button down at 320,90\r\ndrag at 480,180\r\n"
+                          "left button up at 480,180\r\nwheel -120\r\n"
+                          "key down 0x00000010 with shift\r\n"
+                          "key down 0x00000057 with shift\r\ntyped W\r\n"
+                          "key up 0x00000057 with shift\r\nkey up 0x00000010\r\n"
+                          "key down 0x0000001b\r\nclosed\r\n");
 
     const Outcome tone = run(argv[2]);
     CHECK(tone.exitCode == 0u);

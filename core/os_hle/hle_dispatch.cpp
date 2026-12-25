@@ -152,7 +152,10 @@ cpu::HookAction HleDispatcher::onHostCall(cpu::CpuState& state) {
 
 cpu::HookAction HleDispatcher::invoke(cpu::CpuState& state, Suspended frame,
                                       const HleFunction& body) {
-    HleCall call(state, memory_);
+    const auto previous = std::exchange(unfinished_, std::nullopt);
+    const bool retried =
+        previous && previous->rip == state.rip && previous->rsp == state.gpr[cpu::RSP];
+    HleCall call(state, memory_, retried ? previous->startedAt : std::chrono::steady_clock::now());
     try {
         body(call);
     } catch (const UnimplementedSyscallException& feature) {
@@ -161,6 +164,10 @@ cpu::HookAction HleDispatcher::invoke(cpu::CpuState& state, Suspended frame,
                                             frame.args, frame.returnAddress);
         log(LogChannel::Hle, LogLevel::Error, error.what());
         throw error;
+    }
+    if (call.retry_) {
+        unfinished_ = {state.rip, state.gpr[cpu::RSP], call.startedAt()};
+        return cpu::HookAction::Block;
     }
     if (call.guestCall_) {
         // Below the suspended call's return address: 32 bytes of home space, the callee's return

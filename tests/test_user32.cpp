@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -29,7 +30,8 @@ struct Received {
 // Windows whose procedure is a host function, called through the interpreter like guest code.
 struct Fixture {
     GuestProcess process;
-    std::shared_ptr<WindowManager> windows = registerUser32(process);
+    std::shared_ptr<InputQueue> input;
+    std::shared_ptr<WindowManager> windows = registerUser32(process, input);
     test::GuestCaller call{process};
     std::vector<Received> received;
     // Handles a message. False passes it on to DefWindowProcA.
@@ -37,7 +39,7 @@ struct Fixture {
     GuestAddr message = call.reserve(48);
     GuestAddr className = 0;
 
-    Fixture() {
+    explicit Fixture(std::shared_ptr<InputQueue> source = nullptr) : input(std::move(source)) {
         process.load(PeFile::parse(test::helloImage().build(), "test.exe")); // For GetLastError.
         process.hle().add("test.dll", "procedure", [this](HleCall& c) {
             const Received r{c.arg(0), c.arg32(1), c.arg(2), c.arg(3)};
@@ -64,9 +66,10 @@ struct Fixture {
         return address;
     }
     GuestAddr procedure() { return process.hle().resolve("test.dll", "procedure"); }
-    uint32_t registerClass(GuestAddr name) {
+    uint32_t registerClass(GuestAddr name, uint32_t style = 0) {
         const GuestAddr desc = call.reserve(80);
         memory().write<uint32_t>(desc, 80);
+        memory().write<uint32_t>(desc + 4, style);
         memory().write<uint64_t>(desc + 8, procedure());
         memory().write<uint64_t>(desc + 64, name);
         return user("RegisterClassExA", {desc});
@@ -206,6 +209,192 @@ void testMessages() {
     CHECK(field(8) == 0x12 && field(16) == 9);
 }
 
+// Takes the next message, which must be there.
+struct Taken {
+    uint64_t window;
+    uint32_t message;
+    uint64_t wParam, lParam;
+    int32_t x, y;
+};
+Taken take(Fixture& f) {
+    if (f.user("PeekMessageA", {f.message, 0, 0, 0, 1}) == 0) {
+        return {};
+    }
+    GuestMemory& m = f.memory();
+    return {m.read<uint64_t>(f.message), m.read<uint32_t>(f.message + 8),
+            m.read<uint64_t>(f.message + 16), m.read<uint64_t>(f.message + 24),
+            m.read<int32_t>(f.message + 36), m.read<int32_t>(f.message + 40)};
+}
+bool is(const Taken& t, uint32_t message, uint64_t wParam, uint64_t lParam) {
+    return t.message == message && t.wParam == wParam && t.lParam == lParam;
+}
+uint64_t at(uint32_t x, uint32_t y) { return (y & 0xFFFF) << 16 | (x & 0xFFFF); }
+
+constexpr KeyIdentity kW{'W', 0x11};
+constexpr KeyIdentity kLeftShift{0xA0, 0x2A};
+constexpr KeyIdentity kRightAlt{0xA5, 0x38, true};
+constexpr KeyIdentity kF4{0x73, 0x3E};
+constexpr KeyIdentity kCapsLock{0x14, 0x3A};
+
+void testKeyboard() {
+    Fixture f(std::make_shared<InputQueue>());
+    InputQueue& input = *f.input;
+    input.keyDown(kW, u'w'); // No window yet: lost.
+    CHECK(take(f).message == 0);
+    input.keyUp(kW);
+    const uint32_t window = f.create(kOverlapped | kVisible, f.className);
+    CHECK(f.user("ValidateRect", {window, 0}) == 1);
+    CHECK(take(f).message == 0x101); // Released with the window there, as on Windows.
+    const auto held = [&](uint32_t key) { return f.user("GetKeyState", {key}) >> 15 == 0x1FFFF; };
+
+    input.keyDown(kW, u'w');
+    input.keyDown(kW, u'w');
+    input.keyUp(kW);
+    input.keyUp(kW); // Ignored: it is up.
+    CHECK(!held('W')); // Not until the guest takes the message.
+    CHECK(f.user("PeekMessageA", {f.message, 0, 0, 0, 0}) == 1 && !held('W'));
+    CHECK(is(take(f), 0x100, 'W', 0x00110001) && held('W'));
+    // TranslateMessage posts the character ahead of the repeat, once.
+    CHECK(f.user("TranslateMessage", {f.message}) == 1);
+    CHECK(f.user("TranslateMessage", {f.message}) == 1);
+    CHECK(is(take(f), 0x102, 'w', 0x00110001));
+    CHECK(f.user("TranslateMessage", {f.message}) == 0);
+    CHECK(is(take(f), 0x100, 'W', 0x40110001));
+    const Taken up = take(f);
+    CHECK(is(up, 0x101, 'W', 0xC0110001) && up.window == window && !held('W'));
+    CHECK(take(f).message == 0);
+
+    // Messages name the general modifier. GetKeyState also knows the side.
+    input.keyDown(kLeftShift);
+    CHECK(is(take(f), 0x100, 0x10, 0x002A0001));
+    CHECK(held(0x10) && held(0xA0) && !held(0xA1) && !held(0x11));
+    input.releaseAll();
+    CHECK(is(take(f), 0x101, 0x10, 0xC02A0001) && !held(0x10));
+    input.keyDown(kCapsLock);
+    input.keyUp(kCapsLock);
+    CHECK(take(f).message == 0x100 && take(f).message == 0x101);
+    CHECK(f.user("GetKeyState", {0x14}) == 1);
+
+    // With Alt, keys become system keys. Alt-F4 closes the window by default.
+    input.keyDown(kRightAlt);
+    input.keyDown(kF4);
+    input.keyUp(kRightAlt);
+    input.keyUp(kF4);
+    CHECK(is(take(f), 0x104, 0x12, 0x21380001));
+    CHECK(is(take(f), 0x104, 0x73, 0x203E0001));
+    f.received.clear();
+    CHECK(f.user("DispatchMessageA", {f.message}) == 0);
+    CHECK(f.takeMessages() == (Messages{0x104, 0x112, 0x10, 2, 0x82}));
+    CHECK(f.windows->find(window) == nullptr && take(f).message == 0);
+    CHECK_THROWS(f.user("GetKeyState", {1}), UnimplementedSyscallException);
+}
+
+void testMouse() {
+    Fixture f(std::make_shared<InputQueue>());
+    InputQueue& input = *f.input;
+    const GuestAddr name = f.text("DoubleClicks");
+    CHECK(f.registerClass(name, 8) != 0);
+    const uint32_t window = f.create(kOverlapped | kVisible, name);
+    f.windows->find(window)->x = 100;
+    f.windows->find(window)->y = 50;
+    CHECK(f.user("ValidateRect", {window, 0}) == 1);
+
+    input.mouseMove({0.1, 0.1});
+    input.mouseMove({0.5, 0.5}); // Replaces the first.
+    const Taken moved = take(f);
+    CHECK(is(moved, 0x200, 0, at(320, 180)) && moved.x == 420 && moved.y == 230);
+    CHECK(take(f).message == 0);
+
+    input.buttonDown(MouseButton::Right, {0, 0});
+    input.keyDown(kLeftShift);
+    input.mouseMove({-0.5, 1.5}); // Outside, while the button is held
+    input.releaseAll();
+    CHECK(is(take(f), 0x204, 0x02, 0) && take(f).message == 0x100);
+    CHECK(is(take(f), 0x200, 0x06, at(static_cast<uint32_t>(-320), 540)));
+    CHECK(take(f).message == 0x101);
+    CHECK(is(take(f), 0x205, 0, at(static_cast<uint32_t>(-320), 540)));
+
+    input.buttonDown(MouseButton::X2, {0, 0});
+    input.buttonUp(MouseButton::X2, {0, 0});
+    CHECK(is(take(f), 0x20B, 0x2'0040, 0) && is(take(f), 0x20C, 0x2'0000, 0));
+    input.wheel(-120, false, {0.5, 0.5});
+    input.wheel(30, true, {0.5, 0.5});
+    CHECK(is(take(f), 0x20A, 0xFF88'0000, at(420, 230))); // On the screen, not in the window
+    CHECK(is(take(f), 0x20E, 0x001E'0000, at(420, 230)));
+
+    // The second press of a double-click is special, the third is not.
+    Messages messages;
+    for (int i = 0; i < 3; ++i) {
+        input.buttonDown(MouseButton::Left, {0.5, 0.5});
+        input.buttonUp(MouseButton::Left, {0.5, 0.5});
+        messages.push_back(take(f).message);
+        messages.push_back(take(f).message);
+    }
+    input.buttonDown(MouseButton::Left, {0.9, 0.5}); // Too far from the third
+    messages.push_back(take(f).message);
+    CHECK(messages == (Messages{0x201, 0x202, 0x203, 0x202, 0x201, 0x202, 0x201}));
+
+    // Filters leave other messages in the queue. Posted messages come first.
+    input.keyDown(kW);
+    input.mouseMove({0, 0});
+    CHECK(f.user("PostMessageA", {window, 0x8001, 0, 0}) == 1);
+    CHECK(f.user("PeekMessageA", {f.message, 0, 0x200, 0x20E, 1}) == 1);
+    CHECK(f.memory().read<uint32_t>(f.message + 8) == 0x200);
+    CHECK(take(f).message == 0x8001 && take(f).message == 0x100 && take(f).message == 0);
+
+    // A window with a swap chain is the one in the viewport.
+    const uint32_t second = f.create(kOverlapped | kVisible, f.className);
+    CHECK(f.user("ValidateRect", {second, 0}) == 1);
+    input.wheel(120, false, {0, 0});
+    CHECK(take(f).window == second);
+    f.windows->find(window)->hasSwapChain = true;
+    input.wheel(120, false, {0, 0});
+    CHECK(take(f).window == window);
+}
+
+void testWaitingForInput() {
+    Fixture f(std::make_shared<InputQueue>());
+    CHECK_THROWS(f.user("GetMessageA", {f.message, 0, 0, 0}), UnimplementedSyscallException);
+    const uint32_t window = f.create(kOverlapped | kVisible, f.className);
+    CHECK(f.user("ValidateRect", {window, 0}) == 1);
+    std::thread host([&] {
+        for (int i = 0; i < 200; ++i) {
+            f.input->keyDown(kW);
+            f.input->keyUp(kW);
+        }
+    });
+    int balance = 0;
+    for (int i = 0; i < 400; ++i) {
+        CHECK(f.user("GetMessageA", {f.message, 0, 0, 0}) == 1);
+        balance += f.memory().read<uint32_t>(f.message + 8) == 0x100 ? 1 : -1;
+    }
+    host.join();
+    CHECK(balance == 0 && take(f).message == 0);
+}
+
+void testFullQueue() {
+    InputQueue input;
+    input.keyDown(kLeftShift);
+    for (size_t i = 0; i < 2 * InputQueue::kCapacity; ++i) {
+        input.keyDown(kW);
+    }
+    input.buttonDown(MouseButton::Left, {}); // Lost, and so is its release.
+    input.buttonUp(MouseButton::Left, {});
+    input.releaseAll();
+    size_t presses = 0;
+    std::vector<uint8_t> released;
+    while (const auto event = input.take()) {
+        if (event->kind == InputEvent::Kind::KeyDown) {
+            ++presses;
+        } else {
+            CHECK(event->kind == InputEvent::Kind::KeyUp);
+            released.push_back(event->key.virtualKey);
+        }
+    }
+    CHECK(presses == InputQueue::kCapacity);
+    CHECK(released == (std::vector<uint8_t>{'W', 0xA0}));
+}
+
 // Guest code may leave a callback with longjmp. Outer callbacks must still return properly.
 void testAbandonedCallback() {
     GuestProcess process;
@@ -247,6 +436,10 @@ int main() {
     testCreation();
     testRefusedCreation();
     testMessages();
+    testKeyboard();
+    testMouse();
+    testWaitingForInput();
+    testFullQueue();
     testAbandonedCallback();
     return test::testResult();
 }

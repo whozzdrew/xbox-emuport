@@ -84,6 +84,7 @@ macx_add_library(macx_os_hle
   core/os_hle/guest_process.cpp
   core/os_hle/hle_dispatch.cpp
   core/os_hle/pe_loader.cpp
+  core/os_hle/sync_api.cpp
   core/os_hle/user32_api.cpp
   core/os_hle/win32_api.cpp
   core/os_hle/xaudio2_api.cpp
@@ -116,10 +117,12 @@ target_link_libraries(macx-run PRIVATE macx_os_hle)
 # --- macOS host libraries -----------------------------------------------------------------------
 
 if(APPLE)
+  find_library(APPKIT_FRAMEWORK AppKit REQUIRED)
   find_library(AVFAUDIO_FRAMEWORK AVFAudio REQUIRED)
   find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
   find_library(GAMECONTROLLER_FRAMEWORK GameController REQUIRED)
   find_library(METAL_FRAMEWORK Metal REQUIRED)
+  find_library(METALKIT_FRAMEWORK MetalKit REQUIRED)
   find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
 
   macx_add_library(macx_io_audio_input
@@ -149,11 +152,13 @@ if(APPLE)
   target_link_libraries(macx-run PRIVATE macx_host_devices macx_gpu_dx12_metal)
 
   macx_add_library(macx_app_bridge
-    app/bridge/MXEmulator.mm)
+    app/bridge/MXEmulator.mm
+    app/bridge/MXViewportView.mm)
   target_include_directories(macx_app_bridge PUBLIC ${PROJECT_SOURCE_DIR}/app/bridge)
   target_compile_options(macx_app_bridge PRIVATE -fobjc-arc)
   target_link_libraries(macx_app_bridge
-    PRIVATE macx_session macx_host_devices macx_gpu_dx12_metal macx_io_audio_input)
+    PRIVATE macx_session macx_host_devices macx_gpu_dx12_metal macx_io_audio_input
+      ${APPKIT_FRAMEWORK} ${METALKIT_FRAMEWORK})
 endif()
 
 # --- MacX.app -----------------------------------------------------------------------------------
@@ -200,7 +205,9 @@ if(BUILD_TESTING)
   macx_add_test(test_audio_ring_buffer tests/test_audio_ring_buffer.cpp macx_common Threads::Threads)
   macx_add_test(test_audio_mixer tests/test_audio_mixer.cpp macx_audio)
   macx_add_test(test_com tests/test_com.cpp macx_os_hle)
-  macx_add_test(test_user32 tests/test_user32.cpp macx_os_hle)
+  macx_add_test(test_sync tests/test_sync.cpp macx_os_hle Threads::Threads)
+  macx_add_test(test_user32 tests/test_user32.cpp macx_os_hle Threads::Threads)
+  macx_add_test(test_mac_keys tests/test_mac_keys.cpp macx_common)
   macx_add_test(test_xaudio2 tests/test_xaudio2.cpp macx_os_hle)
   macx_add_test(test_shader_container tests/test_shader_container.cpp macx_gpu_frontend)
   macx_add_test(test_d3d12_com tests/test_d3d12_com.cpp macx_d3d12_com)
@@ -214,7 +221,7 @@ if(BUILD_TESTING)
   find_program(MACX_MINGW_CXX x86_64-w64-mingw32-g++)
   if(MACX_MINGW_CXX)
     set(samples ${CMAKE_BINARY_DIR}/d3d12_clear.exe ${CMAKE_BINARY_DIR}/xaudio2_tone.exe
-      ${CMAKE_BINARY_DIR}/dxgi_window.exe)
+      ${CMAKE_BINARY_DIR}/dxgi_window.exe ${CMAKE_BINARY_DIR}/window_input.exe)
     file(GLOB sample_sources CONFIGURE_DEPENDS samples/gdk/*)
     add_custom_command(OUTPUT ${samples}
       COMMAND ${PROJECT_SOURCE_DIR}/samples/gdk/build.sh ${CMAKE_BINARY_DIR}
@@ -235,14 +242,15 @@ if(BUILD_TESTING)
     macx_add_test(test_metal_device tests/test_metal_device.mm macx_gpu_dx12_metal macx_d3d12_com
       ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK})
     target_compile_options(test_metal_device PRIVATE -fobjc-arc)
-    # Takes a sample as its argument, so without the mingw-w64 compiler it has to be run by hand.
+    # Takes samples as its arguments, so without the mingw-w64 compiler it has to be run by hand.
     add_executable(test_app_bridge tests/test_app_bridge.mm)
     target_include_directories(test_app_bridge PRIVATE ${PROJECT_SOURCE_DIR})
     target_compile_options(test_app_bridge PRIVATE -fobjc-arc)
     target_link_libraries(test_app_bridge PRIVATE macx_app_bridge
-      ${FOUNDATION_FRAMEWORK} ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK})
+      ${APPKIT_FRAMEWORK} ${FOUNDATION_FRAMEWORK} ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK})
     if(MACX_MINGW_CXX)
-      add_test(NAME test_app_bridge COMMAND test_app_bridge ${CMAKE_BINARY_DIR}/dxgi_window.exe)
+      add_test(NAME test_app_bridge COMMAND test_app_bridge ${CMAKE_BINARY_DIR}/dxgi_window.exe
+        ${CMAKE_BINARY_DIR}/window_input.exe)
     endif()
     set_tests_properties(test_metal_device PROPERTIES
       SKIP_RETURN_CODE 77 # No usable GPU, as on some virtual machines.

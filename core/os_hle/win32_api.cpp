@@ -229,6 +229,7 @@ void getSystemTimeAsFileTime(HleCall& call) {
 } // namespace
 
 void registerWin32(GuestProcess& process) {
+    registerSync(process);
     HleDispatcher& hle = process.hle();
     GuestProcess* p = &process; // The dispatch table is owned by, and so outlived by, the process.
     const auto kernel32 = [&](const char* name, HleFunction function) {

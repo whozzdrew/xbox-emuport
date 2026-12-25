@@ -439,7 +439,8 @@ private:
 
 class MetalFence final : public Fence {
 public:
-    MetalFence(id<MTLDevice> device, uint64_t initialValue) : event_([device newSharedEvent]) {
+    MetalFence(id<MTLDevice> device, MTLSharedEventListener* listener, uint64_t initialValue)
+        : event_([device newSharedEvent]), listener_(listener) {
         event_.signaledValue = initialValue;
     }
     uint64_t completedValue() const override { return event_.signaledValue; }
@@ -447,10 +448,21 @@ public:
         return [event_ waitUntilSignaledValue:value timeoutMS:timeoutMs];
     }
     void signal(uint64_t value) override { event_.signaledValue = value; }
+    void onCompletion(uint64_t value, std::function<void()> callback) override {
+        // Holds on to the event: the guest may release its fence before the GPU gets there.
+        const id<MTLSharedEvent> event = event_;
+        [event notifyListener:listener_
+                      atValue:value
+                        block:^(id<MTLSharedEvent>, uint64_t) {
+                            (void)event;
+                            callback();
+                        }];
+    }
     id<MTLSharedEvent> event() const { return event_; }
 
 private:
     id<MTLSharedEvent> event_;
+    MTLSharedEventListener* listener_;
 };
 
 // Ends the encoder on every path: Metal aborts if one is released while still open.
@@ -869,7 +881,7 @@ public:
         }
     }
     std::unique_ptr<Fence> createFence(uint64_t initialValue) override {
-        return std::make_unique<MetalFence>(device_, initialValue);
+        return std::make_unique<MetalFence>(device_, listener_, initialValue);
     }
     std::unique_ptr<CommandQueue> createCommandQueue() override {
         return std::make_unique<MetalCommandQueue>(device_, addresses_, logging_);
@@ -901,6 +913,7 @@ public:
 
 private:
     id<MTLDevice> device_;
+    MTLSharedEventListener* listener_ = [[MTLSharedEventListener alloc] init];
     std::shared_ptr<GpuAddressMap> addresses_ = std::make_shared<GpuAddressMap>();
     std::shared_ptr<std::atomic<bool>> logging_ = std::make_shared<std::atomic<bool>>(false);
 };
